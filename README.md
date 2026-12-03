@@ -71,7 +71,7 @@ CONTROLDECK_ALLOW_FETCH=1 ./install.sh fetch <llama.cpp の zip の URL> <llama-
 ./deck.sh node-agent package --release [--notes F] [--dry-run]   # 署名ありだけ。gh release create node-agent-v<版> -R souten-yd/ControlDeck --latest=false（本体の最新を奪わない）
 ```
 - 作りは再現できる（並び・時刻・持ち主を固定）。署名は manifest（`{"name","version","sha256","size"}` を並べ替えた 1 行の JSON）への Ed25519（base64）。Add-on（Noesis の `sign.py`・`release_bundle.py` の署名の確認）と同じやり方で、署名のあとに `install.sh` の公開鍵で検証し、鍵の取り違えなら失敗にする。
-- **署名の鍵**（まだ無い。作るのは利用者の許可を得てから・中身は読まない・出さない）: 置き場は他の鍵と同じ `~/.keys/node-agent-release.pem`（0600。`NODE_AGENT_SIGNING_KEY` で変えられる）。作り方: `umask 077; openssl genpkey -algorithm ed25519 -out ~/.keys/node-agent-release.pem`。
+- **署名の鍵**（2026-12-03 に利用者の許可を得て作成。中身は読まない・出さない。公開鍵 `+/bIMf0ynP9A86jhaJn+wZmV4TYEdcpnri9rHwjvOQQ=`）: 置き場は他の鍵と同じ `~/.keys/node-agent-release.pem`（0600。`NODE_AGENT_SIGNING_KEY` で変えられる）。作り方: `umask 077; openssl genpkey -algorithm ed25519 -out ~/.keys/node-agent-release.pem`。
   公開鍵（秘密ではない）の base64 は `openssl pkey -in ~/.keys/node-agent-release.pem -pubout -outform DER | tail -c 32 | base64` で出せる。それを `install.sh` の `PUBLIC_KEY_B64` と、この README に書いてコミットする。ControlDeck の `trusted-catalog.json` には入れない（Add-on ではなく、本体が取り込む物ではないため）。
 
 ## 確かめ方

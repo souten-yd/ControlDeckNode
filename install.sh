@@ -27,7 +27,7 @@ UNIT_DIR="$HOME/.config/systemd/user"
 UNIT="controldeck-node.service"
 # リリース署名の公開鍵（Ed25519・base64 の生の 32 バイト。秘密ではない）。空の間は署名の確認ができないので install-pkg は断る
 # （鍵を作った後、package.py が「署名した鍵の公開鍵とこの値が同じか」を確かめる）。
-PUBLIC_KEY_B64=""
+PUBLIC_KEY_B64="+/bIMf0ynP9A86jhaJn+wZmV4TYEdcpnri9rHwjvOQQ="
 PKG_NAME="controldeck-node-agent"
 
 die() { echo "エラー: $*" >&2; exit 1; }
