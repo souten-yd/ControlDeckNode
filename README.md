@@ -32,25 +32,53 @@ ControlDeck ゲートウェイ ──(鍵つき・TLS か WireGuard/Tailscale �
   SteamOS の各版の Mesa の版そのものは一次資料で確かめられなかった（実機で `vulkaninfo --summary` の driverInfo が Mesa 25.1.3 以上か確かめる）。
 - 足りないときの対処（どれも OS の領域を書き換えない）: ①SteamOS のベータ／プレビュー（3.8 以降）へ上げる ②distrobox/podman の新しい Arch コンテナの中で Mesa を新しくして llama.cpp をそこで動かす（GPU は /dev/dri を渡す。代理は外のまま、`swap.binary`/`llama.binary` をコンテナ経由の起動スクリプトにする）③flatpak の Mesa（org.freedesktop.Platform.GL）は Flatpak アプリ用で、llama.cpp を flatpak の中に置く場合だけ。いずれも実機で確かめていない。
 - **ROCm は任意**（SteamOS に標準では無い。distrobox の中の ROCm 版 llama.cpp。`kind: steamos-rocm`）。推論 PC（同じ gfx1201 の R9700）で、**ROCm の fp32 の行列の計算が M > 2^19 で黙って壊れる**既知の問題があるので、ROCm を選ぶなら **bf16（または fp16）で計算させる**（fp32 の GEMM を避ける）。Vulkan にはこの問題は無い見込み（未確認）。
-- `install-steamos.sh plan` は GPU（/sys の vendor・device id）を検出して表示し、16GB 向けのモデルの案を出す。
+- `install.sh plan` は GPU（/sys の vendor・device id）を検出して表示し、16GB 向けのモデルの案を出す。
 
 ## 入れ方（ゲーム用 PC で。root では動かさない）
+配るのは**署名つきのパッケージ**（GitHub の別の Release `node-agent-v<版>`。ControlDeck 本体の「最新の Release」には出ない）。
+中身は実行に要るものだけ（`nodeagent.py`・`gamedetect.py`・`install.sh`・`README.md`・`VERSION`）。試験・packaging は入っていない。
+
+### 1 行で取って・確かめて・入れる
 ```
-./install-steamos.sh install --host <待ち受けの IP> --port 8791        # 代理・systemd --user の unit・鍵・証明書。鍵は 1 度だけ表示
-./install-steamos.sh plan                                              # llama.cpp・llama-swap・モデルの取得の手順（表示だけ）
-CONTROLDECK_ALLOW_FETCH=1 ./install-steamos.sh fetch <llama.cpp の zip の URL> <llama-swap の tar.gz の URL>   # 利用者の許可を得てから
+V=0.1.0; B=https://github.com/souten-yd/ControlDeck/releases/download/node-agent-v$V; D=$(mktemp -d) && cd "$D" \
+ && for f in controldeck-node-agent-$V.tar.gz{,.manifest.json,.manifest.sig} SHA256SUMS install.sh; do curl -fsSLO --proto '=https' "$B/$f"; done \
+ && sha256sum -c SHA256SUMS && bash install.sh install-pkg controldeck-node-agent-$V.tar.gz --host <待ち受けの IP> --port 8791
 ```
+- `sha256sum -c` が SHA256SUMS（tar.gz と install.sh）を照らす。続く `install-pkg` が **Ed25519 の署名**（`install.sh` に固定した公開鍵。`openssl` の CLI で確かめる。pip なし）と manifest の sha256・サイズを確かめ、1 つでも合わなければ何も置かずに止まる。
+- 公開鍵は `install.sh` の `PUBLIC_KEY_B64`。**取ってきた install.sh を信じ切らず、この README・Release のノートに書いた値と見比べる**: `grep ^PUBLIC_KEY_B64 install.sh`（鍵を作った後にここへ値を書く。空の間は署名なしを断る）。
+- 展開先: `~/controldeck-node/releases/<版>/`。`current`（今の版）・`previous`（前の版を 1 つ残す）のリンク。unit は `current` を見る。
+- **版を上げても残る**: 設定 `~/.config/controldeck-node/config.json`・鍵（保存は sha256 だけ・作り直さない）・証明書 `~/.local/share/controldeck-node`・`bin`・`llama.cpp`・`models`。初回だけ鍵を 1 度表示する。
+- 動いていれば入れ替えたあと自動で起こし直す。動いていなければ、llama-swap・llama-server・モデルが揃っているときだけ起こす。
+```
+~/controldeck-node/current/install.sh rollback      # 前の版へ戻す（もう一度で元へ）。起こし直す
+~/controldeck-node/current/install.sh status | version
+~/controldeck-node/current/install.sh uninstall [--purge]   # 代理と unit を消す（設定は残す。--purge で全部）
+~/controldeck-node/current/install.sh verify <tar.gz>       # 確かめるだけ
+./install.sh plan                                           # llama.cpp・llama-swap・モデルの取得の手順（表示だけ）
+CONTROLDECK_ALLOW_FETCH=1 ./install.sh fetch <llama.cpp の zip の URL> <llama-swap の tar.gz の URL>   # 利用者の許可を得てから
+```
+- 展開済みのフォルダ（リポジトリの `node-agent/`）から署名なしで入れる開発用: `./install.sh install ...`。公開鍵が空の install.sh で署名なしを試すだけなら `CONTROLDECK_NODE_ALLOW_UNSIGNED=1`（SHA256SUMS の照合だけ・警告つき）。
 - **取得とモデルの転送は利用者の許可を得てから**。推論 PC から LAN で写す（`rsync -avP`）・外から取る（Hugging Face の公開モデルだけ）手順は `plan` に出る。
 - 起動は `systemd --user`（`WantedBy=default.target`）。`loginctl enable-linger` で Game Mode（gamescope-session の自動ログイン）でも起動時から動く。失敗したら Game Mode のログイン後に起動する。
 - 設定は `~/.config/controldeck-node/config.json`（0600）。主な項目: `listen_host/listen_port`・`tls`（`self-signed` か `off`。`off` は loopback か `trusted_tunnel: true`＝WireGuard/Tailscale の中のときだけ許す）・`resume_delay`（既定 120 秒）・
   `swap.hold_seconds`（既定 300 秒）・`swap.preload`・`swap.extra_yaml`（matrix で複数同時に載せる）・`models_dir`・`models`・`llama`・`game`（`ignore_app_ids`・`extra_game_patterns`・`fdinfo`）。
 - ControlDeck へ登録する値: URL（`https://<IP>:8791`）・鍵・証明書の sha256（固定）・`kind`（steamos-vulkan / steamos-rocm / linux-cuda）・`trust: home_lan`。
 
+## パッケージを作る・Release する（開発側）
+版は `nodeagent.py` の `__version__` の 1 か所だけ（書き換えてコミットしてから）。
+```
+./deck.sh node-agent package [--version X]                 # dist/node-agent/ に tar.gz・SHA256SUMS・install.sh・manifest・署名。鍵が無ければ署名なしで作り警告（Release には使えない）
+./deck.sh node-agent package --release [--notes F] [--dry-run]   # 署名ありだけ。gh release create node-agent-v<版> -R souten-yd/ControlDeck --latest=false（本体の最新を奪わない）
+```
+- 作りは再現できる（並び・時刻・持ち主を固定）。署名は manifest（`{"name","version","sha256","size"}` を並べ替えた 1 行の JSON）への Ed25519（base64）。Add-on（Noesis の `sign.py`・`release_bundle.py` の署名の確認）と同じやり方で、署名のあとに `install.sh` の公開鍵で検証し、鍵の取り違えなら失敗にする。
+- **署名の鍵**（まだ無い。作るのは利用者の許可を得てから・中身は読まない・出さない）: 置き場は他の鍵と同じ `~/.keys/node-agent-release.pem`（0600。`NODE_AGENT_SIGNING_KEY` で変えられる）。作り方: `umask 077; openssl genpkey -algorithm ed25519 -out ~/.keys/node-agent-release.pem`。
+  公開鍵（秘密ではない）の base64 は `openssl pkey -in ~/.keys/node-agent-release.pem -pubout -outform DER | tail -c 32 | base64` で出せる。それを `install.sh` の `PUBLIC_KEY_B64` と、この README に書いてコミットする。ControlDeck の `trusted-catalog.json` には入れない（Add-on ではなく、本体が取り込む物ではないため）。
+
 ## 確かめ方
 ```
 curl -sk -H "Authorization: Bearer <鍵>" https://<IP>:8791/status | python3 -m json.tool
 curl -sk -H "Authorization: Bearer <鍵>" https://<IP>:8791/v1/models
-./install-steamos.sh status
+~/controldeck-node/current/install.sh status
 ```
 鍵なしは 401。ゲームを起動して `/status` が `busy: true, reason: "gaming"` になり、VRAM が空くことを見る。
 
@@ -94,8 +122,8 @@ curl -sk -H "Authorization: Bearer <鍵>" https://<IP>:8791/v1/models
 
 ## 消し方
 ```
-./install-steamos.sh uninstall            # 代理と unit を消す（設定・証明書・モデルは残す）
-./install-steamos.sh uninstall --purge    # ~/controldeck-node・設定・状態を全部消す
+~/controldeck-node/current/install.sh uninstall            # 代理と unit を消す（設定・証明書・モデルは残す）
+~/controldeck-node/current/install.sh uninstall --purge    # ~/controldeck-node・設定・状態を全部消す
 ```
 ## 試験
 `./deck.sh tests run` の `backend/tests/test_node_agent.py`（この機械で /proc・/sys の模擬の木と模擬の上流を使う。ゲーム用 PC には触れない）。

@@ -1,0 +1,361 @@
+#!/usr/bin/env bash
+# ControlDeck ノードの代理を SteamOS（ゲーム用 PC）のホームの下へ入れる・戻す・消す。root では動かさない（sudo を使わない）。
+# パッケージ（controldeck-node-agent-<版>.tar.gz。署名つき・docs は README）の中にも、この install.sh がそのまま入っている。
+#   install.sh install-pkg <tar.gz> [--manifest <m>] [--sig <s>] [install の引数]
+#                                            署名と sha256 を確かめてから展開し、current を切り替えて起こし直す（普通はこれ）
+#   install.sh install [--host <待ち受けの IP>] [--port 8791] [--tls self-signed|off] [--tunnel]
+#                                            この install.sh と同じフォルダの中身（展開済みのパッケージ・リポジトリ）をそのまま入れる（署名は見ない）
+#   install.sh verify <tar.gz> [--manifest <m>] [--sig <s>]   確かめるだけ
+#   install.sh rollback                      前の版へ戻す（もう一度で元へ）
+#   install.sh plan                          取得・作りの手順を表示するだけ（実行しない）
+#   install.sh fetch <llama.cpp の zip の URL> <llama-swap の tar.gz の URL>
+#                                            外から取得する。利用者の許可を得てから、CONTROLDECK_ALLOW_FETCH=1 を付けて実行する
+#   install.sh status | version | uninstall [--purge]
+# OS の領域（/usr）は触らない（SteamOS は読み取り専用で、更新で消えるため）。入れる先は全部 $HOME の下。
+#   ~/controldeck-node/releases/<版>/（版ごと・2 つだけ残す）・current・previous（リンク）・bin・llama.cpp・models
+#   設定 ~/.config/controldeck-node（鍵の sha256 を含む）・状態と証明書 ~/.local/share/controldeck-node は版が変わっても残る
+set -euo pipefail
+
+if [ "$(id -u)" -eq 0 ]; then echo "root では実行しません（deck などの一般のユーザーで）" >&2; exit 1; fi
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+APP="$HOME/controldeck-node"
+CONF_DIR="$HOME/.config/controldeck-node"
+CONF="$CONF_DIR/config.json"
+STATE="$HOME/.local/share/controldeck-node"
+UNIT_DIR="$HOME/.config/systemd/user"
+UNIT="controldeck-node.service"
+# リリース署名の公開鍵（Ed25519・base64 の生の 32 バイト。秘密ではない）。空の間は署名の確認ができないので install-pkg は断る
+# （鍵を作った後、package.py が「署名した鍵の公開鍵とこの値が同じか」を確かめる）。
+PUBLIC_KEY_B64=""
+PKG_NAME="controldeck-node-agent"
+
+die() { echo "エラー: $*" >&2; exit 1; }
+
+detect_gpu() {
+  local d v id found=0
+  for d in /sys/class/drm/card[0-9]*/device; do
+    [ -r "$d/vendor" ] || continue
+    v="$(cat "$d/vendor")"; id="$(cat "$d/device" 2>/dev/null || echo ?)"
+    case "$v" in
+      0x1002) echo "GPU: AMD（device $id）$([ "$id" = "0x7550" ] && echo ' = RX 9070 XT 相当（RDNA4・gfx1201）。要 カーネル 6.16+/Mesa 25.2+ = SteamOS 3.8 以降')"; found=1 ;;
+      0x10de) echo "GPU: NVIDIA（device $id）→ kind は linux-cuda"; found=1 ;;
+      0x8086) echo "GPU: Intel（device $id）"; found=1 ;;
+    esac
+  done
+  [ "$found" = 1 ] || echo "GPU: 検出できませんでした（/sys/class/drm）"
+  echo "Vulkan: $(command -v vulkaninfo >/dev/null && vulkaninfo --summary 2>/dev/null | grep -m1 -E 'deviceName|driverInfo' || echo '（vulkaninfo なし。Mesa の版は README の「GPU と Mesa」）')"
+}
+
+cmd_plan() {
+  detect_gpu
+  echo
+  cat <<PLAN
+# 取得と作り（利用者の許可を得てから実行する。この台本は取得しない）
+1. llama.cpp（Vulkan。既定。SteamOS の Mesa の RADV で動く）: 公開の GitHub Release の Linux 用ビルドを使うのが SteamOS では一番楽（OS の領域へ入れず、作らない）。
+     https://github.com/ggml-org/llama.cpp/releases から「ubuntu-vulkan-x64」を含む zip を選ぶ（名前は版で変わる。要確認）
+     展開して $APP/llama.cpp/build/bin/llama-server（と同じ場所の共有ライブラリ）を置く。
+   作る場合（AMD で ROCm・NVIDIA で CUDA は作りが重い。まず Vulkan）: distrobox / podman の Arch コンテナの中で
+     cmake -B build -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release && cmake --build build -j  （出来た build/bin を $APP/llama.cpp へ）
+   ※ pacman で OS へ入れるのは勧めない（steamos-readonly disable が要り、更新で消える）。
+2. llama-swap（MIT・Go の単一バイナリ）: https://github.com/mostlygeek/llama-swap/releases の linux_amd64 の tar.gz
+     展開して $APP/bin/llama-swap。
+3. モデル（*.gguf）: $APP/models/ の下へ。
+   - 推論 PC から LAN で写す: rsync -avP <推論PC>:<モデルのパス>.gguf $APP/models/   （ssh の許可・容量を確認してから）
+   - 外から取る: curl -L -o $APP/models/<名前>.gguf <HuggingFace の resolve URL>    （公開モデルのみ。利用者の許可を得て）
+3b. 16GB の VRAM（RX 9070 XT）向けの既定のモデルの案（実測前の目安。載るかは llama-server のログと /status の vram_used_mb で確かめる）:
+   - 14B 級の dense: Q4_K_M（約 9GB）か Q5_K_M（約 10GB）／Q6_K（約 12GB）。文脈 16k・並列 2 が既定（KV 込みで約 12〜14GB）。Q6_K は文脈 8k・並列 1 まで。
+   - 並列の枠は VRAM しだい。--parallel を増やすと文脈は枠で割られる（-c は全体）。KV が大きいモデルは並列 1〜2。
+   - 30B-A3B 級の MoE: Q4 系で約 17〜19GB と 16GB を超える。IQ3〜Q3_K で約 13〜15GB（ぎりぎり・文脈は 4〜8k）。載らなければ extra_args に --n-cpu-moe（エキスパートを CPU へ）。
+   - ゲームと取り合うので、載せるのは 1 つ（既定の排他）。ゲームの VRAM は推論を止めてから使われる。
+4. 取得は ${APP}/ の下だけ。取得したファイルの sha256 を表示するので、公開の値と照らす。
+PLAN
+}
+
+cmd_fetch() {
+  [ "${CONTROLDECK_ALLOW_FETCH:-}" = "1" ] || die "外からの取得は利用者の許可が要ります（許可を得たら CONTROLDECK_ALLOW_FETCH=1 を付ける）"
+  [ $# -eq 2 ] || die "使い方: fetch <llama.cpp の zip の URL> <llama-swap の tar.gz の URL>"
+  local tmp; tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' RETURN
+  mkdir -p "$APP/llama.cpp/build/bin" "$APP/bin"
+  curl -fL --proto '=https' -o "$tmp/llama.zip" "$1"; sha256sum "$tmp/llama.zip"
+  curl -fL --proto '=https' -o "$tmp/swap.tgz" "$2"; sha256sum "$tmp/swap.tgz"
+  python3 - "$tmp/llama.zip" "$APP/llama.cpp" <<'PY'
+import sys, zipfile, os
+z, dest = sys.argv[1:]
+with zipfile.ZipFile(z) as f:
+    for m in f.namelist():
+        t = os.path.realpath(os.path.join(dest, "build", "bin", os.path.basename(m)))
+        if m.endswith("/") or not t.startswith(os.path.realpath(dest) + os.sep): continue
+        with f.open(m) as src, open(t, "wb") as out: out.write(src.read())
+        os.chmod(t, 0o755)
+PY
+  tar -xzf "$tmp/swap.tgz" -C "$APP/bin" llama-swap
+  chmod 755 "$APP/bin/llama-swap"
+  echo "取得しました。公開の sha256 と照らしてください。"
+}
+
+src_version() {  # $1 = 中身のフォルダ
+  if [ -f "$1/VERSION" ]; then tr -d '[:space:]' < "$1/VERSION"; return; fi
+  sed -n 's/^__version__ = "\([^"]*\)".*/\1/p' "$1/nodeagent.py" | head -n 1
+}
+
+# 署名・sha256 の確認。$1 = tar.gz、あとは --manifest/--sig。成功すると $VERIFIED_VERSION に版が入る
+VERIFIED_VERSION=""
+verify_pkg() {
+  local tar="$1"; shift
+  local manifest="" sig=""
+  while [ $# -gt 0 ]; do
+    case "$1" in --manifest) manifest="$2"; shift 2 ;; --sig) sig="$2"; shift 2 ;; *) die "不明な引数: $1" ;; esac
+  done
+  [ -f "$tar" ] || die "パッケージがありません: $tar"
+  command -v python3 >/dev/null || die "python3 がありません"
+  [ -n "$manifest" ] || manifest="$tar.manifest.json"
+  [ -n "$sig" ] || sig="$tar.manifest.sig"
+  local sums; sums="$(dirname "$tar")/SHA256SUMS"
+  local actual; actual="$(sha256sum "$tar" | cut -d' ' -f1)"
+  if [ -z "$PUBLIC_KEY_B64" ]; then
+    [ "${CONTROLDECK_NODE_ALLOW_UNSIGNED:-}" = "1" ] || die "この install.sh には署名の公開鍵がありません。署名を確かめられないので入れません（試すだけなら CONTROLDECK_NODE_ALLOW_UNSIGNED=1。SHA256SUMS の照合だけ行う）"
+    echo "警告: 署名を確かめていません（公開鍵なし）。SHA256SUMS の照合だけ行います" >&2
+    [ -f "$sums" ] || die "SHA256SUMS が $(dirname "$tar") にありません"
+    local want; want="$(awk -v f="$(basename "$tar")" '$2==f||$2=="*"f {print $1}' "$sums" | head -n 1)"
+    [ -n "$want" ] || die "SHA256SUMS に $(basename "$tar") がありません"
+    [ "$want" = "$actual" ] || die "sha256 が SHA256SUMS と合いません（改ざんか取得の失敗）"
+    VERIFIED_VERSION=""
+    return 0
+  fi
+  command -v openssl >/dev/null || die "openssl がありません（署名の確認に要る）"
+  [ -f "$manifest" ] || die "署名つきの manifest がありません: $manifest"
+  [ -f "$sig" ] || die "署名がありません: $sig"
+  local tmp; tmp="$(mktemp -d)"
+  python3 - "$PUBLIC_KEY_B64" "$sig" "$tmp" <<'PY' || { rm -rf "$tmp"; die "署名の形が正しくありません"; }
+import base64, sys
+pub, sigfile, tmp = sys.argv[1:]
+raw = base64.b64decode(pub, validate=True)
+assert len(raw) == 32
+der = bytes.fromhex("302a300506032b6570032100") + raw  # Ed25519 の SubjectPublicKeyInfo
+open(tmp + "/pub.pem", "w").write("-----BEGIN PUBLIC KEY-----\n" + base64.encodebytes(der).decode() + "-----END PUBLIC KEY-----\n")
+open(tmp + "/sig.bin", "wb").write(base64.b64decode(open(sigfile).read().strip(), validate=True))
+PY
+  if ! openssl pkeyutl -verify -pubin -inkey "$tmp/pub.pem" -rawin -in "$manifest" -sigfile "$tmp/sig.bin" >/dev/null 2>&1; then
+    rm -rf "$tmp"; die "署名が合いません（改ざん・別の鍵・取得の失敗）。入れません"
+  fi
+  rm -rf "$tmp"
+  local fields
+  fields="$(python3 - "$manifest" "$tar" "$actual" "$PKG_NAME" <<'PY'
+import json, os, sys
+m, tar, actual, name = sys.argv[1:]
+d = json.load(open(m))
+if d.get("name") != name: sys.exit("manifest の name が違います")
+if d.get("sha256") != actual: sys.exit("sha256 が署名つきの manifest と合いません（パッケージの改ざん・取り違え）")
+if d.get("size") != os.path.getsize(tar): sys.exit("サイズが署名つきの manifest と合いません")
+print(d["version"])
+PY
+)" || die "manifest の確認に失敗しました"
+  VERIFIED_VERSION="$fields"
+  echo "署名を確認しました（版 $VERIFIED_VERSION・sha256 $actual）"
+}
+
+# tar.gz を $2 へ安全に展開する（絶対パス・.. ・リンク・特殊ファイルは断る）。中身は 1 つのフォルダ。
+extract_pkg() {
+  python3 - "$1" "$2" "$PKG_NAME" <<'PY'
+import os, sys, tarfile
+tar, dest, name = sys.argv[1:]
+root = os.path.realpath(dest)
+with tarfile.open(tar, "r:gz") as t:
+    for m in t.getmembers():
+        p = os.path.normpath(m.name)
+        if os.path.isabs(m.name) or p.startswith("..") or not (m.isreg() or m.isdir()):
+            sys.exit("危ない中身です: " + m.name)
+        if not (p == "." or p.split(os.sep)[0].startswith(name + "-")):
+            sys.exit("想定外の場所です: " + m.name)
+        if not os.path.realpath(os.path.join(root, p)).startswith(root + os.sep):
+            sys.exit("展開先の外へ出ます: " + m.name)
+    for m in t.getmembers():
+        m.mode = 0o755 if (m.isdir() or m.mode & 0o100) else 0o644
+        m.uid = m.gid = 0; m.uname = m.gname = ""
+        t.extract(m, root)
+PY
+}
+
+# $1 = 版の中身のフォルダ（nodeagent.py を含む）。releases/<版> へ置いて current を切り替える。前の版は previous に 1 つ残す。
+deploy_release() {
+  local src="$1" ver; ver="$(src_version "$src")"
+  [ -n "$ver" ] || die "版が分かりません（VERSION も nodeagent.py の __version__ もありません）"
+  case "$ver" in *[!0-9A-Za-z.-]*|"") die "版の形が正しくありません: $ver" ;; esac
+  [ -f "$src/nodeagent.py" ] && [ -f "$src/gamedetect.py" ] || die "nodeagent.py / gamedetect.py がありません: $src"
+  mkdir -p "$APP/releases" "$APP/bin" "$APP/models"
+  local dest="$APP/releases/$ver" cur="" prev=""
+  [ -L "$APP/current" ] && cur="$(basename "$(readlink "$APP/current")")"
+  [ -L "$APP/previous" ] && prev="$(basename "$(readlink "$APP/previous")")"
+  if [ "$cur" != "$ver" ]; then
+    rm -rf "$dest.new"; mkdir -p "$dest.new"
+    cp -p "$src/nodeagent.py" "$src/gamedetect.py" "$dest.new/"
+    for f in install.sh README.md; do [ -f "$src/$f" ] && cp -p "$src/$f" "$dest.new/"; done
+    printf '%s\n' "$ver" > "$dest.new/VERSION"
+    chmod 644 "$dest.new/nodeagent.py" "$dest.new/gamedetect.py"; chmod 755 "$dest.new/install.sh" 2>/dev/null || true
+    rm -rf "$dest"; mv "$dest.new" "$dest"
+    if [ -n "$cur" ]; then ln -sfn "releases/$cur" "$APP/previous.new" && mv -T "$APP/previous.new" "$APP/previous"; fi
+    ln -sfn "releases/$ver" "$APP/current.new" && mv -T "$APP/current.new" "$APP/current"
+  else
+    echo "版 $ver はすでに current です（置き直しません）"
+  fi
+  # 残すのは current と previous だけ
+  local keep_cur keep_prev d
+  keep_cur="$(basename "$(readlink "$APP/current")")"; keep_prev=""
+  [ -L "$APP/previous" ] && keep_prev="$(basename "$(readlink "$APP/previous")")"
+  for d in "$APP/releases"/*/; do
+    d="$(basename "$d")"
+    [ "$d" = "$keep_cur" ] || [ "$d" = "$keep_prev" ] || rm -rf "$APP/releases/$d"
+  done
+  rm -rf "$APP/agent"   # 旧い配置（版なし）の代理のコード。設定・鍵・モデルは別の場所なので残る
+}
+
+write_unit() {
+  mkdir -p "$UNIT_DIR"
+  cat > "$UNIT_DIR/$UNIT" <<UNITEOF
+[Unit]
+Description=ControlDeck node agent (SteamOS game PC)
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 $APP/current/nodeagent.py run --config $CONF
+Restart=always
+RestartSec=5
+KillMode=control-group
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target
+UNITEOF
+  systemctl --user daemon-reload
+  systemctl --user enable "$UNIT" >/dev/null
+}
+
+# 動いていれば入れ替え後に起こし直す。動いていなければ、揃っていれば起こす
+restart_if_needed() {
+  if systemctl --user is-active --quiet "$UNIT" 2>/dev/null; then
+    systemctl --user restart "$UNIT"; echo "動いていたので起こし直しました。"
+  elif [ -x "$APP/bin/llama-swap" ] && [ -x "$APP/llama.cpp/build/bin/llama-server" ] && ls "$APP/models"/*.gguf >/dev/null 2>&1; then
+    systemctl --user restart "$UNIT"; echo "起動しました。"
+  else
+    echo "llama-swap・llama-server・モデルがまだ無いので起動していません。手順: $0 plan （取得は利用者の許可を得てから）"
+  fi
+}
+
+cmd_install() {  # $HERE の中身を入れる。引数: --host --port --tls --tunnel
+  local host="0.0.0.0" port="8791" tls="self-signed" tunnel=false
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --host) host="$2"; shift 2 ;; --port) port="$2"; shift 2 ;; --tls) tls="$2"; shift 2 ;; --tunnel) tunnel=true; shift ;;
+      *) die "不明な引数: $1" ;;
+    esac
+  done
+  command -v python3 >/dev/null || die "python3 がありません"
+  deploy_release "${SRC_DIR:-$HERE}"
+  mkdir -p "$CONF_DIR" "$STATE"
+  chmod 700 "$STATE" "$CONF_DIR"
+  local first=false
+  if [ ! -f "$CONF" ] || ! grep -q api_key_sha256 "$CONF"; then first=true; fi
+  if [ ! -f "$CONF" ]; then   # 既存の設定は書き換えない（版を上げても設定・鍵・証明書は残る）
+    python3 - "$CONF" "$host" "$port" "$tls" "$tunnel" <<'PY'
+import json, sys, os
+path, host, port, tls, tunnel = sys.argv[1:]
+json.dump({"listen_host": host, "listen_port": int(port), "tls": tls, "trusted_tunnel": tunnel == "true"}, open(path, "w"), indent=2)
+os.chmod(path, 0o600)
+PY
+  fi
+  local key=""
+  if $first; then key="$(python3 "$APP/current/nodeagent.py" genkey --config "$CONF")"; fi
+  tls="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("tls","self-signed"))' "$CONF")"
+  port="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("listen_port",8791))' "$CONF")"
+  local fp=""
+  if [ "$tls" = "self-signed" ]; then
+    python3 - "$CONF" "$APP/current" <<'PY'
+import sys; sys.path.insert(0, sys.argv[2])
+import nodeagent, pathlib
+cfg = nodeagent.load_config(sys.argv[1])
+nodeagent.ensure_cert(pathlib.Path(cfg["state_dir"]).expanduser(), cfg.get("cert_hosts", ["127.0.0.1", "localhost"]))
+PY
+    fp="$(python3 "$APP/current/nodeagent.py" fingerprint --config "$CONF")"
+  fi
+  write_unit
+  # Game Mode（gamescope-session の自動ログイン）でも、デスクトップを開かずに起動時から動かすための lingering
+  if ! loginctl enable-linger "$USER" 2>/dev/null; then
+    echo "注意: loginctl enable-linger に失敗しました。Game Mode のログイン後に起動します（手動: sudo loginctl enable-linger $USER）" >&2
+  fi
+  restart_if_needed
+  echo "版: $(cat "$APP/current/VERSION")（前の版: $( [ -L "$APP/previous" ] && basename "$(readlink "$APP/previous")" || echo なし )。戻すなら: $APP/current/install.sh rollback）"
+  echo
+  echo "=== ControlDeck へ登録する値 ==="
+  echo "  URL        : $([ "$tls" = "off" ] && echo http || echo https)://<このPCのIP>:$port"
+  [ -n "$fp" ] && echo "  証明書 sha256: $fp   （自己署名。ControlDeck 側で固定する）"
+  if [ -n "$key" ]; then
+    echo "  鍵         : $key   （この 1 度だけ表示。保存されるのは sha256 だけ。控えてください）"
+  else
+    echo "  鍵         : （作成済み。作り直すなら $APP/current/nodeagent.py genkey --config $CONF）"
+  fi
+  echo "  kind       : steamos-vulkan（AMD なら steamos-rocm でも可）  trust: home_lan（自分の機械と明示したときだけ）"
+}
+
+cmd_install_pkg() {
+  [ $# -ge 1 ] || die "使い方: install-pkg <tar.gz> [--manifest m] [--sig s] [install の引数]"
+  local tar="$1"; shift
+  local vargs=() rest=()
+  while [ $# -gt 0 ]; do
+    case "$1" in --manifest|--sig) vargs+=("$1" "$2"); shift 2 ;; *) rest+=("$1"); shift ;; esac
+  done
+  verify_pkg "$tar" "${vargs[@]+"${vargs[@]}"}"
+  local tmp; tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' RETURN
+  extract_pkg "$tar" "$tmp"
+  local dir; dir="$(find "$tmp" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+  [ -n "$dir" ] || die "パッケージの中にフォルダがありません"
+  if [ -n "$VERIFIED_VERSION" ] && [ "$(src_version "$dir")" != "$VERIFIED_VERSION" ]; then
+    die "パッケージの中の版が署名つきの manifest（$VERIFIED_VERSION）と違います"
+  fi
+  SRC_DIR="$dir" cmd_install "${rest[@]+"${rest[@]}"}"
+}
+
+cmd_verify() {
+  [ $# -ge 1 ] || die "使い方: verify <tar.gz> [--manifest m] [--sig s]"
+  verify_pkg "$@"
+  echo "OK"
+}
+
+cmd_rollback() {
+  [ -L "$APP/previous" ] || die "前の版がありません"
+  local cur prev
+  cur="$(readlink "$APP/current")"; prev="$(readlink "$APP/previous")"
+  [ -d "$APP/$prev" ] || die "前の版の中身がありません: $APP/$prev"
+  ln -sfn "$cur" "$APP/previous.new" && mv -T "$APP/previous.new" "$APP/previous"
+  ln -sfn "$prev" "$APP/current.new" && mv -T "$APP/current.new" "$APP/current"
+  write_unit
+  restart_if_needed
+  echo "戻しました: $(basename "$cur") → $(basename "$prev")（もう一度 rollback で元へ）"
+}
+
+cmd_status() {
+  [ -f "$APP/current/VERSION" ] && echo "版: $(cat "$APP/current/VERSION")"
+  systemctl --user --no-pager status "$UNIT" || true
+  [ -f "$STATE/disabled" ] && echo "手動の「使わない」: オン（$STATE/disabled）" || echo "手動の「使わない」: オフ"
+}
+
+cmd_uninstall() {
+  systemctl --user disable --now "$UNIT" 2>/dev/null || true
+  rm -f "$UNIT_DIR/$UNIT"; systemctl --user daemon-reload || true
+  rm -rf "$APP/agent" "$APP/releases" "$APP/current" "$APP/previous"
+  echo "代理と unit を消しました。残り: 設定 $CONF_DIR・状態/証明書 $STATE・llama.cpp/モデル $APP（--purge で全部消す）。lingering は必要なら: loginctl disable-linger $USER"
+  if [ "${1:-}" = "--purge" ]; then rm -rf "$CONF_DIR" "$STATE" "$APP"; echo "全部消しました。"; fi
+}
+
+case "${1:-}" in
+  install) shift; cmd_install "$@" ;;
+  install-pkg) shift; cmd_install_pkg "$@" ;;
+  verify) shift; cmd_verify "$@" ;;
+  rollback) cmd_rollback ;;
+  version) [ -f "$APP/current/VERSION" ] && cat "$APP/current/VERSION" || src_version "$HERE" ;;
+  plan) cmd_plan ;;
+  fetch) shift; cmd_fetch "$@" ;;
+  status) cmd_status ;;
+  uninstall) shift; cmd_uninstall "$@" ;;
+  *) sed -n '2,19p' "$0"; exit 2 ;;
+esac

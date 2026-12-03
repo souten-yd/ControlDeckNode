@@ -31,7 +31,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gamedetect  # noqa: E402
 
-VERSION = "0.1.0"
+__version__ = "0.1.0"  # 版の置き場はここ 1 か所（packaging/package.py と Release のタグ node-agent-v<版> がこれを読む）
+VERSION = __version__
 SCHEMA = "controldeck-node/1"
 HOP = {"connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "proxy-authorization", "proxy-authenticate", "host"}
 
