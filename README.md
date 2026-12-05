@@ -3,6 +3,8 @@
 根拠: 利用者 2026-12-03「steamOS を積んだ推論 PC を API 化してほしい。ゲーム中を判断して利用をやめたり、中断してほしい」「API の PC 側はモデルの切り替え機能が必要」。
 ゲーム用 PC は**使えるときだけ**ノード。ゲームが始まったら新しい依頼を断り、走っている推論を中断して GPU を空ける。
 
+> 司令塔は `/health`・`/status` を読む。フルの ControlDeck のノードは同じ語・同じ入れ子の状態を `GET <base>/node`（ゲートウェイの鍵）で返す（docs/implementation-status.md 2026-12-05）。
+
 ## 構成
 ```
 ControlDeck ゲートウェイ ──(鍵つき・TLS か WireGuard/Tailscale の中)──> nodeagent.py（外への口は 1 つ）
