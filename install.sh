@@ -1,19 +1,21 @@
 #!/usr/bin/env bash
-# ControlDeck ノードの代理を SteamOS（ゲーム用 PC）のホームの下へ入れる・戻す・消す。root では動かさない（sudo を使わない）。
+# ControlDeck ノードの代理を SteamOS のゲーム用 PC・Ubuntu などの推論 PC のホームの下へ入れる・戻す・消す。root では動かさない（sudo を使わない）。
 # パッケージ（controldeck-node-agent-<版>.tar.gz。署名つき・docs は README）の中にも、この install.sh がそのまま入っている。
 #   install.sh install-pkg <tar.gz> [--manifest <m>] [--sig <s>] [install の引数]
 #                                            署名と sha256 を確かめてから展開し、current を切り替えて起こし直す（普通はこれ）
 #   install.sh install [--host <待ち受けの IP>] [--port 8791] [--tls self-signed|off] [--tunnel] [--linger]
+#                      [--profile steamos|linux] [--upstream llama-swap|controldeck]   （新しい設定を作るときだけ。省略時は /etc/os-release の ID で
+#                                            steamos→steamos、それ以外→linux。upstream は llama-swap）
 #                                            この install.sh と同じフォルダの中身（展開済みのパッケージ・リポジトリ）をそのまま入れる（署名は見ない）
 #   install.sh verify <tar.gz> [--manifest <m>] [--sig <s>]   確かめるだけ
 #   install.sh rollback                      前の版へ戻す（もう一度で元へ）
 #   install.sh apply <tar.gz> [--dev]        代理が受け取った更新を入れる（代理が systemd-run で代理の外から呼ぶ。state の incoming の中だけ）。
 #                                            署名を確かめ、入れ替えて起こし直し、APPLY_WAIT 秒のうちに新しい版が起きなければ前の版へ戻す
-#   install.sh plan                          取得・作りの手順を表示するだけ（実行しない）
+#   install.sh plan [--profile steamos|linux]  取得・作りの手順を表示するだけ（実行しない）
 #   install.sh fetch <llama.cpp の zip の URL> <llama-swap の tar.gz の URL>
 #                                            外から取得する。利用者の許可を得てから、CONTROLDECK_ALLOW_FETCH=1 を付けて実行する
 #   install.sh status | version | uninstall [--purge]
-# OS の領域（/usr）は触らない（SteamOS は読み取り専用で、更新で消えるため）。入れる先は全部 $HOME の下。
+# OS の領域（/usr・/etc）は触らない（SteamOS は読み取り専用で、更新で消えるため。Linux でも sudo を使わない）。入れる先は全部 $HOME の下。
 #   ~/controldeck-node/releases/<版>/（版ごと・2 つだけ残す）・current・previous（リンク）・bin・llama.cpp・models
 #   設定 ~/.config/controldeck-node（鍵の sha256 を含む）・状態と証明書 ~/.local/share/controldeck-node は版が変わっても残る
 set -euo pipefail
@@ -35,6 +37,30 @@ STEAMSHINE_OFFSETS="-5 0 1 2 9 10 11 21"
 # （鍵を作った後、package.py が「署名した鍵の公開鍵とこの値が同じか」を確かめる）。
 PUBLIC_KEY_B64="+/bIMf0ynP9A86jhaJn+wZmV4TYEdcpnri9rHwjvOQQ="
 PKG_NAME="controldeck-node-agent"
+OS_RELEASE="${CONTROLDECK_NODE_OS_RELEASE:-/etc/os-release}"   # 試験用に差し替えられる
+
+# 機械の形: 設定にあればそれ、無ければ /etc/os-release の ID（steamos→steamos、それ以外→linux）
+detect_profile() {
+  local id=""
+  if [ -f "$CONF" ]; then
+    id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("profile",""))' "$CONF" 2>/dev/null || true)"
+    case "$id" in steamos|linux) echo "$id"; return ;; esac
+  fi
+  id="$( [ -r "$OS_RELEASE" ] && ( . "$OS_RELEASE" 2>/dev/null; echo "${ID:-}" ) || true )"
+  if [ "$id" = "steamos" ]; then echo steamos; else echo linux; fi
+}
+
+# linux の kind の案: NVIDIA→linux-cuda、/opt/rocm のある AMD→linux-rocm、それ以外→linux-vulkan
+suggest_kind() {
+  local d v nv=false amd=false
+  for d in /sys/class/drm/card[0-9]*/device; do
+    [ -r "$d/vendor" ] || continue
+    case "$(cat "$d/vendor")" in 0x10de) nv=true ;; 0x1002) amd=true ;; esac
+  done
+  if $nv; then echo linux-cuda
+  elif $amd && [ -d "${CONTROLDECK_NODE_ROCM_DIR:-/opt/rocm}" ]; then echo linux-rocm
+  else echo linux-vulkan; fi
+}
 
 die() { echo "エラー: $*" >&2; exit 1; }
 
@@ -44,7 +70,7 @@ detect_gpu() {
     [ -r "$d/vendor" ] || continue
     v="$(cat "$d/vendor")"; id="$(cat "$d/device" 2>/dev/null || echo ?)"
     case "$v" in
-      0x1002) echo "GPU: AMD（device $id）$([ "$id" = "0x7550" ] && echo ' = RX 9070 XT 相当（RDNA4・gfx1201）。要 カーネル 6.16+/Mesa 25.2+ = SteamOS 3.8 以降')"; found=1 ;;
+      0x1002) echo "GPU: AMD（device $id）$([ "$id" = "0x7550" ] && echo ' = RX 9070 XT 相当（RDNA4・gfx1201）。要 カーネル 6.16+/Mesa 25.2+$([ "${PROFILE:-}" = steamos ] && echo ' = SteamOS 3.8 以降')')"; found=1 ;;
       0x10de) echo "GPU: NVIDIA（device $id）→ kind は linux-cuda"; found=1 ;;
       0x8086) echo "GPU: Intel（device $id）"; found=1 ;;
     esac
@@ -54,8 +80,15 @@ detect_gpu() {
 }
 
 cmd_plan() {
+  local profile=""
+  if [ "${1:-}" = "--profile" ]; then profile="${2:-}"; fi
+  [ -n "$profile" ] || profile="$(detect_profile)"
+  case "$profile" in steamos|linux) ;; *) die "profile は steamos か linux です" ;; esac
+  PROFILE="$profile"
+  echo "機械の形（profile）: $profile$([ "$profile" = linux ] && echo "   kind の案: $(suggest_kind)")"
   detect_gpu
   echo
+  if [ "$profile" = linux ]; then cmd_plan_linux; return; fi
   cat <<PLAN
 # 取得と作り（利用者の許可を得てから実行する。この台本は取得しない）
 1. llama.cpp（Vulkan。既定。SteamOS の Mesa の RADV で動く）: 公開の GitHub Release の Linux 用ビルドを使うのが SteamOS では一番楽（OS の領域へ入れず、作らない）。
@@ -75,6 +108,27 @@ cmd_plan() {
    - 30B-A3B 級の MoE: Q4 系で約 17〜19GB と 16GB を超える。IQ3〜Q3_K で約 13〜15GB（ぎりぎり・文脈は 4〜8k）。載らなければ extra_args に --n-cpu-moe（エキスパートを CPU へ）。
    - ゲームと取り合うので、載せるのは 1 つ（既定の排他）。ゲームの VRAM は推論を止めてから使われる。
 4. 取得は ${APP}/ の下だけ。取得したファイルの sha256 を表示するので、公開の値と照らす。
+PLAN
+}
+
+cmd_plan_linux() {
+  cat <<PLAN
+# Ubuntu などの推論 PC（profile=linux）。ゲーム・SteamShine の検出は既定で切。OS の領域（/usr・/etc）は触らず、sudo を使わない。
+A. ControlDeck を中継する形（upstream.mode=controldeck。当面の推奨）:
+   同じ機械で ControlDeck（既定 :8765）が Strata・Radiance・llama.cpp などを動かし GPU を管理している間は、代理は何も起こさず /v1/* を
+   ControlDeck のゲートウェイ（http://127.0.0.1:8765/api/v1/llm/v1。loopback は鍵が要らない）へ中継する。取得するものは無い。
+     $0 install --upstream controldeck
+B. 代理が llama-swap を動かす形（upstream.mode=llama-swap。ControlDeck が別の機械へ移ったあとの推論専用機向け）:
+   GPU を取り合うので、ControlDeck のランタイムが GPU を持っている間は使わない。
+   1. llama.cpp（公開の GitHub Release のビルドを使うのが楽。名前は版で変わる。要確認）: https://github.com/ggml-org/llama.cpp/releases
+      - AMD + ROCm（/opt/rocm がある機械）: 「ubuntu-rocm」を含む zip があればそれ。無ければ自分で作る:
+          cmake -B build -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx1201 -DCMAKE_BUILD_TYPE=Release && cmake --build build -j   （R9700 は gfx1201。推測・要確認）
+      - Vulkan（AMD・Intel・NVIDIA 共通で楽）: 「ubuntu-vulkan-x64」を含む zip
+      - NVIDIA: CUDA ビルド（kind は linux-cuda）
+      展開して $APP/llama.cpp/build/bin/llama-server（と同じ場所の共有ライブラリ）を置く。
+   2. llama-swap（MIT）: https://github.com/mostlygeek/llama-swap/releases の linux_amd64 の tar.gz → $APP/bin/llama-swap
+   3. モデル（*.gguf）: $APP/models/ の下へ（ControlDeck のモデルを使い回すなら models_dir を設定で向ける）。
+   取得は利用者の許可を得てから（fetch は CONTROLDECK_ALLOW_FETCH=1 が要る）。取得したファイルの sha256 を公開の値と照らす。
 PLAN
 }
 
@@ -258,7 +312,7 @@ write_unit() {
   mkdir -p "$UNIT_DIR"
   cat > "$UNIT_DIR/$UNIT" <<'UNITEOF'
 [Unit]
-Description=ControlDeck node agent (SteamOS game PC)
+Description=ControlDeck node agent
 After=network-online.target
 # 繰り返しの最後の砦（10 分に 5 回で止まり、OnFailure の recover が、試用中の版なら lkg へ戻す）。先に guard.sh の「10 分に 3 回」が効く
 StartLimitIntervalSec=600
@@ -305,9 +359,11 @@ UNITEOF
 
 # 動いていれば入れ替え後に起こし直す。動いていなければ、揃っていれば起こす
 restart_if_needed() {
+  local mode
+  mode="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("upstream",{}).get("mode","llama-swap"))' "$CONF" 2>/dev/null || echo llama-swap)"
   if systemctl --user is-active --quiet "$UNIT" 2>/dev/null; then
     systemctl --user restart "$UNIT"; echo "動いていたので起こし直しました。"
-  elif [ -x "$APP/bin/llama-swap" ] && [ -x "$APP/llama.cpp/build/bin/llama-server" ] && ls "$APP/models"/*.gguf >/dev/null 2>&1; then
+  elif [ "$mode" = controldeck ] || { [ -x "$APP/bin/llama-swap" ] && [ -x "$APP/llama.cpp/build/bin/llama-server" ] && ls "$APP/models"/*.gguf >/dev/null 2>&1; }; then
     systemctl --user restart "$UNIT"; echo "起動しました。"
   else
     echo "llama-swap・llama-server・モデルがまだ無いので起動していません。手順: $0 plan （取得は利用者の許可を得てから）"
@@ -315,26 +371,36 @@ restart_if_needed() {
 }
 
 cmd_install() {  # $HERE の中身を入れる。引数: --host --port --tls --tunnel
-  local host="0.0.0.0" port="8791" tls="self-signed" tunnel=false linger=false
+  local host="0.0.0.0" port="8791" tls="self-signed" tunnel=false linger=false profile="" upstream="llama-swap"
   while [ $# -gt 0 ]; do
     case "$1" in
       --host) host="$2"; shift 2 ;; --port) port="$2"; shift 2 ;; --tls) tls="$2"; shift 2 ;; --tunnel) tunnel=true; shift ;;
       --linger) linger=true; shift ;;
+      --profile) profile="$2"; shift 2 ;; --upstream) upstream="$2"; shift 2 ;;
       *) die "不明な引数: $1" ;;
     esac
   done
   command -v python3 >/dev/null || die "python3 がありません"
-  if [ ! -f "$CONF" ]; then check_port "$port" "待ち受け"; check_port 8792 "llama-swap"; fi
+  [ -n "$profile" ] || profile="$(detect_profile)"
+  case "$profile" in steamos|linux) ;; *) die "--profile は steamos か linux です" ;; esac
+  case "$upstream" in llama-swap|controldeck) ;; *) die "--upstream は llama-swap か controldeck です" ;; esac
+  if [ ! -f "$CONF" ]; then
+    check_port "$port" "待ち受け"
+    [ "$upstream" = controldeck ] || check_port 8792 "llama-swap"
+  fi
   deploy_release "${SRC_DIR:-$HERE}"
   mkdir -p "$CONF_DIR" "$STATE"
   chmod 700 "$STATE" "$CONF_DIR"
   local first=false
   if [ ! -f "$CONF" ] || ! grep -q api_key_sha256 "$CONF"; then first=true; fi
   if [ ! -f "$CONF" ]; then   # 既存の設定は書き換えない（版を上げても設定・鍵・証明書は残る）
-    python3 - "$CONF" "$host" "$port" "$tls" "$tunnel" <<'PY'
+    python3 - "$CONF" "$host" "$port" "$tls" "$tunnel" "$profile" "$upstream" "$([ "$profile" = linux ] && suggest_kind || true)" <<'PY'
 import json, sys, os
-path, host, port, tls, tunnel = sys.argv[1:]
-json.dump({"listen_host": host, "listen_port": int(port), "tls": tls, "trusted_tunnel": tunnel == "true"}, open(path, "w"), indent=2)
+path, host, port, tls, tunnel, profile, upstream, kind = sys.argv[1:]
+cfg = {"listen_host": host, "listen_port": int(port), "tls": tls, "trusted_tunnel": tunnel == "true", "profile": profile}
+if kind: cfg["kind"] = kind
+if upstream != "llama-swap": cfg["upstream"] = {"mode": upstream}
+json.dump(cfg, open(path, "w"), indent=2)
 os.chmod(path, 0o600)
 PY
   fi
@@ -373,7 +439,13 @@ PY
   else
     echo "  鍵         : （作成済み。作り直すなら $APP/current/nodeagent.py genkey --config $CONF）"
   fi
-  echo "  kind       : steamos-vulkan（AMD なら steamos-rocm でも可）  trust: home_lan（自分の機械と明示したときだけ）"
+  profile="$(detect_profile)"
+  if [ "$profile" = linux ]; then
+    echo "  kind       : $(suggest_kind)（案。設定の kind で変えられる）  profile: linux  upstream: $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("upstream",{}).get("mode","llama-swap"))' "$CONF")"
+    echo "  trust: home_lan（自分の機械と明示したときだけ）"
+  else
+    echo "  kind       : steamos-vulkan（AMD なら steamos-rocm でも可）  profile: steamos  trust: home_lan（自分の機械と明示したときだけ）"
+  fi
 }
 
 cmd_install_pkg() {
@@ -500,9 +572,9 @@ case "${1:-}" in
   rollback) cmd_rollback ;;
   apply) shift; cmd_apply "$@" ;;
   version) [ -f "$APP/current/VERSION" ] && cat "$APP/current/VERSION" || src_version "$HERE" ;;
-  plan) cmd_plan ;;
+  plan) shift; cmd_plan "$@" ;;
   fetch) shift; cmd_fetch "$@" ;;
   status) cmd_status ;;
   uninstall) shift; cmd_uninstall "$@" ;;
-  *) sed -n '2,22p' "$0"; exit 2 ;;
+  *) sed -n '2,24p' "$0"; exit 2 ;;
 esac

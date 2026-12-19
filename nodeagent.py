@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""ControlDeck ノードの代理（SteamOS のゲーム用 PC 向け。標準ライブラリだけ・常駐は最小の芯だけ）。
+"""ControlDeck ノードの代理（SteamOS のゲーム用 PC・Ubuntu などの推論 PC 向け。標準ライブラリだけ・常駐は最小の芯だけ）。
+
+機械の形（profile）: steamos（ゲーム用 PC。ゲーム・SteamShine の検出が入）か linux（推論 PC。検出は切）。
+上流（upstream.mode）: llama-swap（代理が llama-swap と llama-server を起こす）か controldeck（同じ機械の ControlDeck のゲートウェイへ中継するだけ。ランタイムは起こさない）。
 
 芯（常に動く・1 本の selectors の輪＋見張りの 1 本。接続ごとのスレッドは作らない）:
 - 受付の口 1 つ（鍵つき・TLS）。/v1/* は手元の llama-swap（127.0.0.1）へ中継。busy のときは 503（X-Node-Busy）で断る。
@@ -20,6 +23,7 @@ import errno
 import gc
 import json
 import os
+import re
 import selectors
 import signal
 import socket
@@ -30,7 +34,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gamedetect  # noqa: E402
 
-__version__ = "0.2.1"  # 版の置き場はここ 1 か所（packaging/package.py と Release のタグ v<版> がこれを読む）
+__version__ = "0.3.0"  # 版の置き場はここ 1 か所（packaging/package.py と Release のタグ v<版> がこれを読む）
 def _installed_version() -> str:
     """版のフォルダの VERSION（パッケージが書く。開発用の版 <版>-dev.<時刻> もここ）。無ければ __version__。"""
     try:
@@ -49,14 +53,35 @@ HOP = {"connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrad
 # SteamShine（Sunshine）の口は基準（既定 47989）からのずらし（src/network.cpp の map_port）: -5・0・+1・+2・+9・+10・+11・+21。mDNS 5353。
 STEAMSHINE_OFFSETS = (-5, 0, 1, 2, 9, 10, 11, 21)
 STEAMSHINE_BASE = 47989
+# ControlDeck は loopback でもこの見出しが無いと鍵を求める（security/localhost.py の is_loopback。ブラウザ経由の CSRF を塞ぐ印）。
+# 代理は依頼者の鍵を自分で確かめたうえで、上流へはこの印を自分で付ける（依頼者が送った同名の見出しは捨てる）。
+CD_LOCAL_HEADER = ("X-Requested-With", "ControlDeck")
+# 中継する依頼は全部「機密の印」を付ける（gateway.py の CONFIDENTIAL_HEADER）。ゲートウェイはこの印があると cloud: と RunPod へ出さず、
+# 手元のノードだけで処理する。ノードを「手元の LLM」として登録した司令塔の守る資料が、この中継からクラウドへ出ないための最後の層。
+CD_CONFIDENTIAL_HEADER = ("X-Control-Deck-Confidential", "1")
+CD_SET_HEADERS = (CD_LOCAL_HEADER, CD_CONFIDENTIAL_HEADER)
+# controldeck の中継で通す口（ControlDeck のゲートウェイ models_mgmt/gateway.py の /v1/*。モデル名は英数字と ._:- だけ）
+CD_PATHS = re.compile(r"/v1/(models(/[A-Za-z0-9][A-Za-z0-9._:-]{0,127}/load)?|status|embeddings|rerank|audio/transcriptions|audio/speech|node|chat/completions)")
 OPS_MAX = 2                      # 同時に起こす操作の処理の上限
 HEAD_MAX = 16 * 1024
 BODY_MAX = {"/v1": 64 * 1024 * 1024, "/control": 64 * 1024}
 OUT_HIGH = 1024 * 1024           # 依頼者へ書き切れていない分がこれを超えたら上流の読みを止める（大きなバッファを持たない）
 
+PROFILES = ("steamos", "linux")
+UPSTREAM_MODES = ("llama-swap", "controldeck")
+# 機械の形ごとの既定（設定ファイルの値が優先）。linux はゲームも SteamShine も見ない（設定で入にできる）
+PROFILE_DEFAULTS: dict = {
+    "steamos": {},
+    "linux": {"kind": "linux-vulkan", "node_id": "linux-pc", "game": {"enabled": False}, "steamshine": {"enabled": False}},
+}
+
 DEFAULTS: dict = {
     "node_id": "steamos-pc",
-    "kind": "steamos-vulkan",                 # steamos-vulkan | steamos-rocm | linux-cuda
+    "profile": "steamos",                     # steamos | linux（install.sh は /etc/os-release の ID で選ぶ）
+    "kind": "steamos-vulkan",                 # steamos-vulkan | steamos-rocm | linux-rocm | linux-vulkan | linux-cuda
+    # 上流。llama-swap = 代理が llama-swap を起こす。controldeck = 同じ機械の ControlDeck のゲートウェイへ /v1/* を中継するだけ
+    # （ゲートウェイは loopback から鍵が要らないので鍵は持たない。url は loopback の http だけ）
+    "upstream": {"mode": "llama-swap", "url": "http://127.0.0.1:8765/api/v1/llm/v1", "probe_timeout_s": 2.0},
     "listen_host": "0.0.0.0",
     "listen_port": 8791,
     "tls": "self-signed",                     # self-signed | off（off は loopback か trusted_tunnel=true のときだけ）
@@ -71,7 +96,7 @@ DEFAULTS: dict = {
     "gpu_vendor": "auto",
     "upstream_timeout": 3600,
     "lkg_after_s": 300,                       # この時間、芯が健康に回り続けたら「最後に正常だった版」とする
-    "game": {"ignore_app_ids": [], "extra_game_patterns": [], "steam_library_dirs": ["~/.local/share/Steam/steamapps"],
+    "game": {"enabled": True, "ignore_app_ids": [], "extra_game_patterns": [], "steam_library_dirs": ["~/.local/share/Steam/steamapps"],
              "fdinfo": {"enabled": False, "min_vram_mb": 1024, "exclude_comm": []}},
     # SteamShine（同じ PC の配信のホスト）: 配信中はゲーム中と同じに扱う。serverinfo は SteamShine が動いているときだけ 10 秒に 1 回
     # 状態の口（https://127.0.0.1:<conf の port+1>/api/steamshine/v1/host/activity）が読めればそれが正本。読めないときだけ serverinfo。
@@ -113,13 +138,24 @@ def load_config(path: str | os.PathLike) -> dict:
     if os.path.exists(p):
         with open(p, encoding="utf-8") as f:
             raw = json.load(f)
-    cfg = deep_merge(DEFAULTS, raw)
+    prof = raw.get("profile", DEFAULTS["profile"])
+    cfg = deep_merge(deep_merge(DEFAULTS, PROFILE_DEFAULTS.get(prof, {})), raw)
     cfg["_config_path"] = p
     return cfg
 
 
 def is_loopback(host: str) -> bool:
     return host in ("127.0.0.1", "::1", "localhost")
+
+
+def upstream_target(cfg: dict) -> tuple[int, str]:
+    """controldeck の上流の (口, パスの前置き)。url は loopback の http だけ（外へ出さない）。不正なら ValueError。"""
+    from urllib.parse import urlsplit
+
+    u = urlsplit(str(cfg["upstream"]["url"]))
+    if u.scheme != "http" or u.hostname not in ("127.0.0.1", "localhost", "::1") or u.query or u.fragment:
+        raise ValueError("upstream.url は loopback の http だけです（例 http://127.0.0.1:8765/api/v1/llm/v1）")
+    return (u.port or 80), u.path.rstrip("/")
 
 
 def steamshine_base_port(conf_path: str, default: int = STEAMSHINE_BASE) -> int:
@@ -148,12 +184,23 @@ def validate_config(cfg: dict) -> list[str]:
         problems.append("鍵がありません（nodeagent.py genkey で作る）")
     if cfg["tls"] == "off" and not (is_loopback(cfg["listen_host"]) or cfg["trusted_tunnel"]):
         problems.append("TLS なしで聞けるのは loopback か trusted_tunnel=true（WireGuard/Tailscale の中）のときだけ")
+    if cfg.get("profile") not in PROFILES:
+        problems.append(f"profile は {' か '.join(PROFILES)} のどちらかです")
+    mode = cfg["upstream"].get("mode")
+    if mode not in UPSTREAM_MODES:
+        problems.append(f"upstream.mode は {' か '.join(UPSTREAM_MODES)} のどちらかです")
+    if mode == "controldeck":
+        try:
+            upstream_target(cfg)
+        except ValueError as exc:
+            problems.append(str(exc))
     # モデルが 0 個でも芯は起動する（モデルは後から置ける）。無いことは /diag の warnings と状態 not_installed に出す
     reserved = steamshine_ports(cfg["steamshine"]["conf"])
-    for name, port in (("listen_port", cfg["listen_port"]), ("swap.port", cfg["swap"]["port"])):
+    ports = [("listen_port", cfg["listen_port"])] + ([("swap.port", cfg["swap"]["port"])] if mode != "controldeck" else [])
+    for name, port in ports:
         if int(port or 0) in reserved:
             problems.append(f"{name}={port} は SteamShine の口と重なります（{sorted(reserved)} を避ける）")
-    if cfg["listen_port"] and cfg["listen_port"] == cfg["swap"]["port"]:
+    if mode != "controldeck" and cfg["listen_port"] and cfg["listen_port"] == cfg["swap"]["port"]:
         problems.append("listen_port と swap.port が同じです")
     return problems
 
@@ -291,10 +338,10 @@ def sd_notify(msg: str) -> bool:
         return False
 
 
-def http_get_raw(port: int, path: str, timeout: float = 2.0, method: str = "GET") -> tuple[int, bytes]:
-    """127.0.0.1 への小さな HTTP/1.0 の要求（http.client を読み込まない）。(状態, 本文)。"""
+def http_get_raw(port: int, path: str, timeout: float = 2.0, method: str = "GET", extra: str = "") -> tuple[int, bytes]:
+    """127.0.0.1 への小さな HTTP/1.0 の要求（http.client を読み込まない）。(状態, 本文)。extra は足す見出しの行（"K: V\\r\\n"）。"""
     with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
-        s.sendall(f"{method} {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n".encode())
+        s.sendall(f"{method} {path} HTTP/1.0\r\nHost: 127.0.0.1\r\n{extra}Content-Length: 0\r\n\r\n".encode())
         buf = bytearray()
         while len(buf) < 4 * 1024 * 1024:
             chunk = s.recv(65536)
@@ -359,6 +406,8 @@ class Supervisor:
         self.cfg = cfg
         self.proc_root, self.sys_root, self.clock = proc_root, sys_root, clock
         self._popen = popen
+        self.cd = cfg["upstream"].get("mode") == "controldeck"   # controldeck: ランタイムは起こさず、ゲートウェイを見るだけ
+        self.cd_available: list[str] = []
         self.http_get = http_get or self._http_get
         self.fetch_serverinfo = self._fetch_serverinfo
         self.fetch_activity = self._fetch_activity
@@ -424,10 +473,50 @@ class Supervisor:
 
     # ---- 上流（llama-swap）
     def _http_get(self, path: str, timeout: float = 2.0):
+        if self.cd:      # path はゲートウェイの前置きからの相対（/status・/models）
+            port, base = upstream_target(self.cfg)
+            return http_get_raw(port, base + path, timeout, extra=f"{CD_LOCAL_HEADER[0]}: {CD_LOCAL_HEADER[1]}\r\n")
         return http_get_raw(self.cfg["swap"]["port"], path, timeout)
 
     def http_get_post(self, path: str) -> None:
         http_get_raw(self.cfg["swap"]["port"], path, 3.0, method="POST")
+
+    def _tick_gateway(self, now: float) -> None:
+        """controldeck: ゲートウェイの /status が読めれば running。読めない回数が限度を超えたら server_down（起こし直しはしない＝ControlDeck のもの）。"""
+        try:
+            code, body = self.http_get("/status", float(self.cfg["upstream"].get("probe_timeout_s", 2.0)))
+            data = json.loads(body) if code == 200 else None
+        except (OSError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            self.server_state, self.child_fail, self.last_error = "running", 0, None
+            self.loaded = tuple(sorted(str(x) for x in (data.get("loaded") or []) if isinstance(x, str)))
+        else:
+            self.child_fail += 1
+            if self.child_fail >= self.cfg["child"]["health_fail_limit"]:
+                self.server_state, self.loaded = "stopped", ()
+                self.last_error = "ControlDeck のゲートウェイの /v1/status が読めません"
+        if self._ticks % 5 == 1 and self.server_state == "running":
+            try:
+                code, body = self.http_get("/models", 2.0)
+                items = json.loads(body).get("data", []) if code == 200 else None
+                if isinstance(items, list):
+                    # cloud: はゲートウェイの外（OpenRouter など）。このノードの LLM ではないので載せない
+                    self.cd_available = sorted(str(i["id"]) for i in items
+                                               if isinstance(i, dict) and "id" in i and not str(i["id"]).startswith("cloud:"))
+            except (OSError, ValueError, AttributeError):
+                pass
+
+    def load_cd(self, model: str) -> None:
+        """controldeck: ゲートウェイへモデルの載せ替えを頼む（ゲートウェイは載るまで返さない。裏のスレッドで）。"""
+        try:
+            port, base = upstream_target(self.cfg)
+            http_get_raw(port, f"{base}/models/{model}/load", float(self.cfg["start_timeout"]), method="POST",
+                         extra=f"{CD_LOCAL_HEADER[0]}: {CD_LOCAL_HEADER[1]}\r\n")
+        except (OSError, ValueError):
+            pass
+        finally:
+            self._preloading = False
 
     def popen(self, cmd, **kw):
         if self._popen is not None:
@@ -619,7 +708,7 @@ class Supervisor:
             now = self.clock()
             self._ticks += 1
             procs = gamedetect.scan_processes(self.proc_root)
-            found = gamedetect.detect_game(self.cfg["game"], self.proc_root, procs)
+            found = gamedetect.detect_game(self.cfg["game"], self.proc_root, procs) if self.cfg["game"].get("enabled", True) else None
             if found:
                 self.stream_src["judged_by"] = "proc"
             else:
@@ -643,6 +732,12 @@ class Supervisor:
                     emit(self.cfg, "streaming_end" if self.game.source == "steamshine" else "game_end", app_id=self.game.app_id)
                     self.game, self.game_since = None, None
             powering = self.power_until > now
+            if self.cd:      # 上流は ControlDeck のもの。止めず、新しい依頼を断る（busy）だけ。走っている依頼はゲーム・電源・手動のとき切る
+                if self.manual_disabled() and self.game is None:
+                    self.inflight.abort_all("manual")
+                self._tick_gateway(now)
+                self._after_tick(now)
+                return
             want = self.game is None and not self.manual_disabled() and not powering and now >= self.child_paused_until
             if not want:
                 if self.proc is not None:
@@ -717,6 +812,8 @@ class Supervisor:
             self.lkg_marked = mark_lkg(self.cfg)
 
     def _preload(self, model: str) -> None:
+        if self.cd:
+            return self.load_cd(model)
         try:
             http_get_raw(self.cfg["swap"]["port"], f"/upstream/{model}/health", self.cfg["start_timeout"])
         except OSError:
@@ -758,12 +855,13 @@ class Supervisor:
         if self.game is not None and self.last_game_seen:
             resume_at = self.last_game_seen + self.cfg["resume_delay"]
         sw = self.cfg["swap"]
-        avail = available_models(self.cfg)
+        avail = {} if self.cd else available_models(self.cfg)
         hold_until = self.switched_at + sw["hold_seconds"] if self.switched_at else None
         switching = sorted(set(self.waiting_for.values()))
         return {
             "schema": SCHEMA,
-            "node": {"id": self.cfg["node_id"], "kind": self.cfg["kind"], "agent_version": VERSION},
+            "node": {"id": self.cfg["node_id"], "kind": self.cfg["kind"], "agent_version": VERSION, "profile": self.cfg["profile"]},
+            "upstream": {"mode": self.cfg["upstream"]["mode"], "healthy": self.server_state == "running"},
             "busy": busy, "reason": reason,
             "since": self.game_since if reason in ("gaming", "streaming") else None,
             "resume_at": resume_at,
@@ -771,7 +869,7 @@ class Supervisor:
             "manual_disabled": self.manual_disabled(),
             "gpu": gpu,
             "server": {"state": self.server_state, "pid": self.proc.pid if self.proc else None,
-                       "loaded": list(self.loaded), "available": sorted(avail),
+                       "loaded": list(self.loaded), "available": list(self.cd_available) if self.cd else sorted(avail),
                        "slots": self.slots,
                        "missing": list(self._missing[1]) if self.server_state == "not_installed" else [],
                        "last_error": self.last_error},
@@ -1242,7 +1340,7 @@ class AgentServer:
         if p.startswith("/control/models"):
             return self._models(c)
         if p == "/v1/models" and m == "GET":
-            return self._list_models(c)
+            return self._list_models_cd(c) if sup.cd else self._list_models(c)
         if p.startswith("/v1/") or p == "/v1":
             return self._proxy(c)
         if p.startswith("/control/"):
@@ -1320,6 +1418,8 @@ class AgentServer:
             return self._refuse(c, "models", "この機械では遠隔のモデルの管理を切っています")
         sub = c.path[len("/control/models"):].strip("/") or "list"
         body = self._json_body(c)
+        if self.sup.cd:
+            return self._models_cd(c, sub, body)
         if sub == "list" and c.method == "GET":
             return self._start_op(c, "models_list", {"loaded": list(self.sup.loaded)})
         if sub in ("add", "remove") and c.method == "POST":
@@ -1346,6 +1446,39 @@ class AgentServer:
             return self._respond(c, 202, {"accepted": True, "model": model})
         audit(self.cfg, c.path, "denied", c.peer, reason="unknown_op")
         self._respond(c, 404, {"error": {"message": "not found", "type": "not_found"}})
+
+    def _models_cd(self, c: Conn, sub: str, body: dict) -> None:
+        """controldeck: 一覧と載せ替え（ゲートウェイへ）だけ。登録・消去・外すは ControlDeck の仕事なので unsupported で断る。"""
+        sup = self.sup
+        if sub == "list" and c.method == "GET":
+            gpu = gamedetect.read_gpu("/sys", self.cfg["gpu_vendor"])
+            loaded = set(sup.loaded)
+            return self._respond(c, 200, {"models": [{"id": m, "loaded": m in loaded, "source": "controldeck"} for m in sup.cd_available],
+                                          "disk": None, "vram_total_mb": gpu.vram_total_mb})
+        if sub == "load" and c.method == "POST":
+            model = str(body.get("model") or "")
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", model) or (sup.cd_available and model not in sup.cd_available):
+                return self._respond(c, 404, {"error": {"message": "置いていないモデルです", "type": "not_found"}})
+            if sup.busy()[0]:
+                return self._busy_503(c)
+            if not sup._preloading:
+                sup._preloading = True
+                threading.Thread(target=sup.load_cd, args=(model,), daemon=True).start()
+            audit(self.cfg, "models_load", "accepted", c.peer, model=model)
+            return self._respond(c, 202, {"accepted": True, "model": model})
+        if sub in ("add", "remove", "unload") and c.method == "POST":
+            return self._refuse(c, f"models_{sub}", "この機械は ControlDeck のゲートウェイへ中継する形（upstream.mode=controldeck）なので、"
+                                "モデルの登録・消去・解放は ControlDeck 側で行います", 409, "unsupported")
+        audit(self.cfg, c.path, "denied", c.peer, reason="unknown_op")
+        self._respond(c, 404, {"error": {"message": "not found", "type": "not_found"}})
+
+    def _list_models_cd(self, c: Conn) -> None:
+        """controldeck: ゲートウェイの一覧から cloud: を外した物（このノードで動く LLM だけ）を返す。"""
+        if self.sup.busy()[0]:
+            return self._busy_503(c)
+        loaded = set(self.sup.loaded)
+        data = [{"id": a, "object": "model", "owned_by": self.cfg["node_id"], "loaded": a in loaded} for a in self.sup.cd_available]
+        self._respond(c, 200, {"object": "list", "data": data})
 
     def _list_models(self, c: Conn) -> None:
         """置いてある全部を返し、読み込み済みに loaded の印を付ける。busy のときは 503（ゲートウェイが外す）。"""
@@ -1426,6 +1559,10 @@ class AgentServer:
     # ---- 中継
     def _proxy(self, c: Conn) -> None:
         sup, cfg = self.sup, self.cfg
+        if sup.cd and not (CD_PATHS.fullmatch(c.path) and (c.method, c.path) not in (("POST", "/v1/models"), ("GET", "/v1/chat/completions"))):
+            # ゲートウェイは loopback から鍵が要らないので、中継するのは決まった口だけ（.. や %2e で別の道へ出さない）
+            audit(cfg, c.path, "denied", c.peer, reason="cd_path")
+            return self._respond(c, 404, {"error": {"message": "この機械が中継する口ではありません", "type": "not_found"}})
         if sup.busy()[0]:
             return self._busy_503(c)
         model = None
@@ -1434,19 +1571,34 @@ class AgentServer:
                 model = json.loads(bytes(c.body)).get("model")
             except (ValueError, AttributeError):
                 model = None
+        if sup.cd and isinstance(model, str) and model.startswith("cloud:"):
+            # このノードは手元の LLM として登録される。ゲートウェイ越しにクラウドへ出す道を開けない（機密の印と二重の守り）
+            audit(cfg, c.path, "denied", c.peer, reason="cloud_model", model=model[:120])
+            return self._respond(c, 403, {"error": {"message": "このノードは手元の LLM だけを中継します（cloud: のモデルは使えません）",
+                                                    "type": "refused", "code": "local_only"}})
         held = sup.block_switch(model)
         if held:   # 切り替えた直後は別のモデルへ替えない。ゲートウェイは別のノードへ回せる
             body = {"error": {"message": "切り替えに時間がかかります（直前に別のモデルへ切り替えたばかり）", "type": "node_busy",
                               "code": "busy_switching"}, "switch_cost": held}
             return self._respond(c, 503, body, {"X-Node-Busy": "switching", "Retry-After": str(max(1, int(held["hold_until"] - sup.clock())))})
-        c.switching = bool(model) and model not in sup.loaded
+        target = c.target
+        if sup.cd:     # ControlDeck のゲートウェイ（/v1 の部分を前置きへ付け替える。載せ替えはゲートウェイが自分で待つ）
+            port, base = upstream_target(cfg)
+            target = base + c.target[len("/v1"):]
+            c.switching = False
+        else:
+            port = cfg["swap"]["port"]
+            c.switching = bool(model) and model not in sup.loaded
         try:
-            up = socket.create_connection(("127.0.0.1", cfg["swap"]["port"]), timeout=2)
+            up = socket.create_connection(("127.0.0.1", port), timeout=2)
         except OSError:
             return self._busy_503(c)   # 上流に届かない（止まった直後）。開始前なのでゲートウェイは次へ回せる
         up.setblocking(False)
-        hdrs = [f"{c.method} {c.target} HTTP/1.0", f"Host: 127.0.0.1:{cfg['swap']['port']}", "Connection: close"]
-        hdrs += [f"{k}: {v}" for k, v in c.headers.items() if k not in HOP]
+        hdrs = [f"{c.method} {target} HTTP/1.0", f"Host: 127.0.0.1:{port}", "Connection: close"]
+        own = {k.lower() for k, _ in CD_SET_HEADERS} if sup.cd else set()
+        hdrs += [f"{k}: {v}" for k, v in c.headers.items() if k not in HOP and k not in own]
+        if sup.cd:
+            hdrs += [f"{k}: {v}" for k, v in CD_SET_HEADERS]
         hdrs.append(f"Content-Length: {len(c.body)}")
         c.up, c.up_out = up, ("\r\n".join(hdrs) + "\r\n\r\n").encode() + bytes(c.body)
         c.body = bytearray()

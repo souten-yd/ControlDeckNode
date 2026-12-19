@@ -6,6 +6,19 @@
 
 根拠: 2026-12-03 利用者「steamOS を積んだ推論 PC を API 化」、2026-12-19 利用者「メインサーバーと事前に接続済みの場合は、WOL や、電源操作、terminal からの API サーバアプリの開発や更新などの自動化や、メインサーバーからの操作もできるようにして」「異常状態を上位サーバーへ通知する」「診断機能を備える」。
 
+## 0. 機械の形（profile）と上流（upstream）
+- `profile`（代理の設定。`/status` の `node.profile`）: `steamos`（ゲーム用 PC。既定）か `linux`（Ubuntu・Debian・Fedora などの推論 PC）。install.sh は /etc/os-release の ID が `steamos` なら steamos、それ以外は linux を新しい設定へ書く（設定で上書きできる）。
+  linux は既定でゲームの検出（`game.enabled`）と SteamShine の検出（`steamshine.enabled`）が切（設定で入にできる）。切のとき busy の `gaming`・`streaming` は起きない。
+- `kind`（`/status` の `node.kind`。自由な文字列で ControlDeck は表示と判断の材料にする）: `steamos-vulkan`・`steamos-rocm`・`linux-rocm`（/opt/rocm のある AMD）・`linux-vulkan`・`linux-cuda`。
+- `upstream.mode`（`/status` の `upstream.mode`・`upstream.healthy`）: `llama-swap`（既定。代理が llama-swap と llama-server を起こす）か `controldeck`。
+  `controldeck` は代理が子を起こさず、`/v1/*` の決まった口（`/v1/models`・`/v1/models/{m}/load`・`/v1/status`・`/v1/embeddings`・`/v1/rerank`・`/v1/audio/transcriptions`・`/v1/audio/speech`・`/v1/node`・`/v1/chat/completions`）だけを
+  同じ機械の ControlDeck のゲートウェイ（`upstream.url`。既定 `http://127.0.0.1:8765/api/v1/llm/v1`。loopback の http だけ）へそのまま中継する（SSE も流す）。
+  上流の鍵は持たない。ゲートウェイは loopback でも `X-Requested-With: ControlDeck` が無ければ鍵を求める（ControlDeck の security/localhost.py）ので、代理が自分で付ける。依頼者の `Authorization` は上流へ渡さない。知らない口は 404。
+  **手元の LLM だけ**: 中継する依頼には全部 `X-Control-Deck-Confidential: 1` を付ける（依頼者が送った同名の見出しは捨てる）。ゲートウェイはこの印があると `cloud:` と RunPod へ出さず、手元のノードだけで処理する。
+  さらに `/v1/models` は代理が `cloud:` を外した一覧を返し、`model` が `cloud:` で始まる依頼は上流へ送らずに 403 `{"error":{"type":"refused","code":"local_only"}}` で断る（このノードを手元の LLM として登録した司令塔の守る資料をクラウドへ出さない）。
+  `upstream.healthy` はゲートウェイの `/v1/status` が読めるか（読めない回数が限度を超えると busy `server_down`）。`server.loaded` はそこの `loaded`、`server.available` は `/v1/models` から `cloud:` を外した物。
+  ゲーム・配信・電源・手動で busy になっても上流（ControlDeck のランタイム）は止めない（新しい依頼を断り、走っている依頼を切るだけ）。
+
 ## 1. つなぎ方（ペア）
 - 口は 1 つ（既定 `8791`。SteamShine の口 47984・47989〜47991・47998〜48000・48010 と mDNS 5353 は使わない。SteamShine の `port` を変えていればその基準からずらした口）。
 - 通信は **TLS（自己署名。ControlDeck は証明書の sha256 を固定＝ピン留め）** か、WireGuard・Tailscale の中の http（代理の設定 `trusted_tunnel: true`）か loopback だけ。
@@ -84,6 +97,9 @@ ControlDeck は busy のノードへ振らず、開始前の 503（`X-Node-Busy`
 | `POST /control/models/load` | `{"model"}` | 202（読み込みは裏で） | 404・503 busy |
 | `POST /control/models/unload` | なし | 200（全部外す） | 503 `server_down` |
 
+`upstream.mode=controldeck` のときの `/control/models`: `GET` は `{"models":[{"id","loaded","source":"controldeck"}],"disk":null,"vram_total_mb"}`、`load` はゲートウェイの `/models/{m}/load` へ頼む（202。名前は英数字と `._:-`）、
+`add`・`remove`・`unload` は **409 `unsupported`**（`{"error":{"type":"refused","code":"unsupported"}}`。モデルの登録・消去・解放は ControlDeck 側の仕事）。`refusal_codes` に `unsupported` を足した。
+
 更新の署名: manifest は `{"name":"controldeck-node-agent","version","sha256","size"}` を並べ替えた 1 行の JSON。署名は manifest のバイト列への Ed25519（base64）。
 代理は**いま入っている版の install.sh に固定した公開鍵**（`PUBLIC_KEY_B64`）で確かめる（送られてきた鍵は使わない）。
 開発用（署名なし）は、版に `dev` を含み、代理の設定 `remote_ops.allow_dev_unsigned: true` の機械だけ（既定は切）。
@@ -96,7 +112,7 @@ ControlDeck は busy のノードへ振らず、開始前の 503（`X-Node-Busy`
 `gaming`・`busy`・`reason`・`game`・`errors`（`last_error`・`recent`〔最近の異常の出来事〕・`update`〔最後の更新の記録〕・`recovery`〔guard.sh の最後の記録 recovery.json。`event`・`reason`・`trial`・`detail`〕）・
 `stream_source`（配信の判定の出どころ: `judged_by` は `activity`〔SteamShine の状態の口〕・`serverinfo`・`proc`〔/proc のゲーム検出〕・`none`〔SteamShine が動いていない・見ていない〕、`steamshine_running`、
 `activity` と `serverinfo` それぞれの `last_try_at`・`last_ok_at`〔最後に読めた時刻〕・`last_error`〔読めなかった理由の符号: `http_<コード>`・`bad_json`・`bad_schema`・`bad_http`・`timeout`・`unreachable`・`error`〕）・
-`clock`（`time`・`ntp_synced`。ControlDeck は自分の時刻と比べられる）・`cert`（`not_after`）・`uptime_s`・`threads`・`ops_running`・`warnings`（`--mlock`・`--no-mmap`・`ttl=0`・SteamShine の口との重なり・モデルが無い・llama-swap／llama-server が無い）・`ops`。
+`clock`（`time`・`ntp_synced`。ControlDeck は自分の時刻と比べられる）・`cert`（`not_after`）・`uptime_s`・`threads`・`ops_running`・`warnings`（`--mlock`・`--no-mmap`・`ttl=0`・SteamShine の口との重なり・モデルが無い・llama-swap／llama-server が無い）・`ops`。`upstream`（`mode`・`healthy`・`profile`）も入る。`upstream.mode=controldeck` のときの警告は、ゲートウェイが読めないことと SteamShine の口の重なりだけ（モデル・llama-swap が無い警告は出さない）。
 
 ## 6. 自己回復（代理の中で閉じる。ControlDeck は出来事で知るだけ）
 - systemd --user の unit（`controldeck-node.service`）: `Type=notify`・`WatchdogSec=60`（芯の輪と見張りの両方が回っているときだけ `WATCHDOG=1`）・`Restart=on-failure`・`RestartMode=direct`（自動の再起動の途中では OnFailure を動かさず、StartLimit に達したときだけ動く。systemd 254 以降。古い systemd は知らない項目の警告を出して無視する）・
