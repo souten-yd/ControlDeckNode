@@ -141,20 +141,53 @@ def fdinfo_gpu_users(proc_root: str | os.PathLike, min_vram_mb: int, exclude: fr
     return found
 
 
-def steam_app_name(app_id: str, library_dirs: list[str]) -> str | None:
-    """appmanifest_<id>.acf の "name"（無ければ None）。"""
+_NAME_CACHE: dict = {}      # (app_id, 探す先) -> (名前か None, 調べた時刻)。名前は変わらないので見つかれば永久、無いときは _NAME_RETRY_S 後に再び探す
+_NAME_RETRY_S = 60.0
+_VDF_PATH = re.compile(r'"path"\s+"((?:[^"\\]|\\.)*)"')
+
+
+def steam_library_dirs(base_dirs: list[str]) -> list[str]:
+    """探す steamapps の一覧。設定の steam_library_dirs ＋ それぞれの libraryfolders.vdf に書かれた全部のライブラリ（別のドライブ・SD も）。
+    vdf は "path" "<絵>" の行だけを拾う最小の読み方（Valve の KeyValues 全体は読まない）。読めなければ設定の一覧だけ。"""
+    out: list[str] = []
+    for d in base_dirs:
+        d = os.path.expanduser(d)
+        if d not in out:
+            out.append(d)
+        try:
+            text = _read(os.path.join(d, "libraryfolders.vdf"))
+        except OSError:
+            continue
+        for m in _VDF_PATH.finditer(text):
+            lib = os.path.join(re.sub(r"\\(.)", r"\1", m.group(1)), "steamapps")
+            if lib not in out:
+                out.append(lib)
+    return out
+
+
+def steam_app_name(app_id: str, library_dirs: list[str], now: float | None = None) -> str | None:
+    """appmanifest_<id>.acf の "name"（無ければ None）。全部のライブラリ（libraryfolders.vdf）から探し、app_id ごとに結果を覚える（毎回ファイルを読まない）。"""
     if not app_id.isdigit():
         return None
-    for d in library_dirs:
-        manifest = os.path.join(os.path.expanduser(d), f"appmanifest_{app_id}.acf")
+    now = time.monotonic() if now is None else now
+    key = (app_id, tuple(library_dirs))
+    hit = _NAME_CACHE.get(key)
+    if hit is not None and (hit[0] is not None or now - hit[1] < _NAME_RETRY_S):
+        return hit[0]
+    name = None
+    for d in steam_library_dirs(library_dirs):
         try:
-            text = _read(manifest)
+            text = _read(os.path.join(d, f"appmanifest_{app_id}.acf"))
         except OSError:
             continue
         m = re.search(r'"name"\s+"([^"]*)"', text)
         if m:
-            return m.group(1)
-    return None
+            name = m.group(1)
+            break
+    if len(_NAME_CACHE) > 256:
+        _NAME_CACHE.clear()
+    _NAME_CACHE[key] = (name, now)
+    return name
 
 
 def detect_game(cfg: dict, proc_root: str | os.PathLike = "/proc", procs: list[Proc] | None = None) -> Game | None:
