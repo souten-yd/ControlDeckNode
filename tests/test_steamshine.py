@@ -163,10 +163,15 @@ class StreamingDetectTests(AgentCase):
 class ActivityParseTests(unittest.TestCase):
     def test_parse_activity(self):
         """目的: 状態の口の応答は 200・status=true・schema_version=1・streaming.state が文字列のときだけ採る（404・知らない版・壊れた JSON・形違いは None）。
-        根拠: 2026-12-19 SteamShine との約束（404・知らない schema_version は serverinfo へ戻る）。"""
+        根拠: 2026-12-19 SteamShine との約束（404・401・知らない schema_version は serverinfo へ戻る）。実機の応答の見本つき。"""
         ok = json.dumps(activity("idle")).encode()
         self.assertIsNotNone(gamedetect.parse_activity(200, ok))
         self.assertIsNone(gamedetect.parse_activity(404, ok))
+        self.assertIsNone(gamedetect.parse_activity(401, ok))      # 認証が要ると判断されたとき（転送ヘッダ・別の Host 名・LAN の宛先）
+        real = (b'{"application_running":false,"game":{"state":"idle"},"power":{"blockers":[],"cautions":[],"safe":true},'
+                b'"schema_version":1,"status":true,"streaming":{"active":false,"sessions":0,"state":"idle"}}')
+        got = gamedetect.parse_activity(200, real)             # 実機の SteamShine 52d1e7ab の未接続の応答
+        self.assertTrue(got and not gamedetect.activity_streaming(got) and gamedetect.activity_blockers(got) == [])
         self.assertIsNone(gamedetect.parse_activity(200, json.dumps(activity("idle", schema=2)).encode()))
         self.assertIsNone(gamedetect.parse_activity(200, json.dumps(activity("idle", status=False)).encode()))
         self.assertIsNone(gamedetect.parse_activity(200, b"not json"))
@@ -217,7 +222,7 @@ class ActivityParseTests(unittest.TestCase):
                     seen.append((self.path, self.headers.get("Host"), self.headers.get("X-Forwarded-For")))
                     ok = self.path == gamedetect.ACTIVITY_PATH and not self.server.missing
                     body = json.dumps(activity("active")).encode() if ok else b"{}"
-                    self.send_response(200 if ok else 404)
+                    self.send_response(200 if ok else self.server.deny)
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
@@ -226,7 +231,7 @@ class ActivityParseTests(unittest.TestCase):
                     pass
 
             srv = http.server.HTTPServer(("127.0.0.1", 0), H)
-            srv.missing = False
+            srv.missing, srv.deny = False, 404
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             ctx.load_cert_chain(crt, key)
             srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
@@ -240,7 +245,9 @@ class ActivityParseTests(unittest.TestCase):
                 self.assertEqual(seen[0][1], f"127.0.0.1:{port}")
                 self.assertIsNone(seen[0][2])
                 srv.missing = True
-                self.assertIsNone(gamedetect.fetch_activity(port, 3))
+                self.assertIsNone(gamedetect.fetch_activity(port, 3))      # 404（古い版）
+                srv.deny = 401
+                self.assertIsNone(gamedetect.fetch_activity(port, 3))      # 401（認証が要ると判断された）
             finally:
                 srv.shutdown()
                 srv.server_close()
