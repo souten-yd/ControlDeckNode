@@ -28,7 +28,7 @@ ControlDeck との約束（API・鍵・証明書・出来事・診断の形）�
 ## 代理に固有の決まり
 - **標準ライブラリだけ・超軽量**: SteamOS 標準の python3 で動く。pip で足さない。芯（常に動く物）は 1 本の selectors の輪＋見張りの 1 本。接続ごとのスレッドを作らない。
   芯の import は要る物だけ（http.server・http.client・dataclasses・pathlib・argparse・tarfile を読まない）。重い処理は `agentops.py`（必要時起動の別のプロセス）か systemd-run の一時の unit へ。
-- **メモリの目安**: 芯の常駐は VmRSS 約 25 MB（うち専有の RssAnon 約 12.5 MB。2026-12-19 の開発機の実測）を上限の目安にし、増える変更は `packaging/measure_rss.py` で前後を測ってから入れる（試験 `test_memory` が RssAnon と VmRSS の上限を見張る）。
+- **メモリの目安**: 芯の常駐は VmRSS 約 20 MB（うち専有の RssAnon 約 8 MB。0.4.1 のモジュール起動・2026-12-19 の開発機の実測。実機は約 9.7 MB）を上限の目安にし、増える変更は `packaging/measure_rss.py` で前後を測ってから入れる（試験 `test_memory` が RssAnon と VmRSS の上限を見張る）。
   推論の部品は ttl でモデルを外し、mmap で読み（`--no-mmap`・`--mlock` を既定にしない）、ゲーム・配信で全部止める。
 - **任意のシェルを動かす口を作らない**: 代理が受けるのは CONTRACT.md の決まった操作の名前だけ。開発でシェルが要るときは利用者が自分で用意する SSH を使う（代理の口に入れない）。新しい操作を足すときは CONTRACT.md と ControlDeck の route_map を先に直す。
 - **SteamShine と競合しない**: 口（47984〜48010・48989 は使われていない・5353）・unit の名前・パス・環境変数（`STEAMSHINE_*`）を使わない。gamescope・仮想ディスプレイ・SteamShine の lease と drop-in に触らない（読むだけ）。配信中はゲーム中と同じに扱う。SteamShine の更新と同時に自分の更新をしない。lingering を既定で有効にしない。

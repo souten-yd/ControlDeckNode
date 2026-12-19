@@ -67,19 +67,27 @@ def ctl_call(cfg: dict, req: dict, timeout: float = 3.0) -> dict | None:
 
 
 def peer_uid_ok(addr: tuple, port: int, uid: int, tcp_path: str = "/proc/net/tcp") -> bool:
-    """この接続（addr = 相手の (ip, port)）の持ち主が自分の uid か。見つからなければ許す（見えないときに画面を使えなくしない）。別の uid なら False。"""
+    """この接続（addr = 相手の (ip, port)）の持ち主が自分の uid か。/proc/net/tcp と tcp6（IPv4 射影）で（相手の ip:port → 画面の 127.0.0.1:口）の行を探す。
+    見つからない・読めない・形が分からないときは断る（fail closed。同じ機械の別の利用者を断る守りが、見つからない場合に抜けない）。"""
     try:
-        ip = "".join(f"{int(x):02X}" for x in reversed(addr[0].split(".")))
-        local, remote = f"{ip}:{addr[1]:04X}", f"0100007F:{port:04X}"
-        with open(tcp_path) as f:
-            next(f, None)
-            for line in f:
-                cols = line.split()
-                if len(cols) > 7 and cols[1] == local and cols[2] == remote:
-                    return int(cols[7]) == uid
-    except (OSError, ValueError, IndexError):
-        return True
-    return True
+        packed = "".join(f"{int(x):02X}" for x in reversed(str(addr[0]).split(".")))
+        if len(packed) != 8:
+            return False
+        want = (("", tcp_path), ("0000000000000000FFFF0000", tcp_path + "6"))
+        for prefix, path in want:
+            local, remote = f"{prefix}{packed}:{int(addr[1]):04X}", f"{prefix}0100007F:{int(port):04X}"
+            try:
+                with open(path) as f:
+                    next(f, None)
+                    for line in f:
+                        cols = line.split()
+                        if len(cols) > 7 and cols[1] == local and cols[2] == remote:
+                            return int(cols[7]) == uid
+            except OSError:
+                continue
+    except (ValueError, IndexError, TypeError):
+        return False
+    return False
 
 
 REASON_JA = {"gaming": "ゲーム中", "streaming": "配信中（SteamShine）", "manual": "手動で「使わない」", "loading": "モデルを読み込み中",

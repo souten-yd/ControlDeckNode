@@ -142,16 +142,26 @@ class GuardTests(WebBase):
         self.assertEqual(self.wj("GET", "/api/state")[1]["error"], "other_user")
 
     def test_peer_uid_from_proc_net_tcp(self):
-        """目的: peer_uid_ok は /proc/net/tcp の（相手の ip:port → 画面の 127.0.0.1:口）の行の uid を自分の uid と照らす。見つからなければ許す。
-        根拠: 2026-12-19 依頼（他の利用者の接続を断る）。"""
+        """目的: peer_uid_ok は /proc/net/tcp と tcp6（IPv4 射影）の（相手の ip:port → 画面の 127.0.0.1:口）の行の uid を自分の uid と照らす。
+        見つからない・読めない・形が分からないときは断る（fail closed）。
+        根拠: 2026-12-19 依頼（他の利用者の接続を断る）・docs/ISSUES.md #30（見つからないときに許していた）。"""
+        head = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "tcp"
-            f.write_text("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
-                         "   0: 0100007F:C350 0100007F:224A 01 00000000:00000000 00:00000000 00000000  1001        0 5 1 0\n")
+            f.write_text(head + "   0: 0100007F:C350 0100007F:224A 01 00000000:00000000 00:00000000 00000000  1001        0 5 1 0\n")
             self.assertFalse(webui.peer_uid_ok(("127.0.0.1", 0xC350), 0x224A, 1000, str(f)))
             self.assertTrue(webui.peer_uid_ok(("127.0.0.1", 0xC350), 0x224A, 1001, str(f)))
-            self.assertTrue(webui.peer_uid_ok(("127.0.0.1", 1), 0x224A, 1000, str(f)))
-            self.assertTrue(webui.peer_uid_ok(("127.0.0.1", 1), 1, 1000, str(Path(d) / "none")))
+            # 見つからない（行が無い）・ファイルが無い・相手の形が分からない → 断る
+            self.assertFalse(webui.peer_uid_ok(("127.0.0.1", 1), 0x224A, 1000, str(f)))
+            self.assertFalse(webui.peer_uid_ok(("127.0.0.1", 1), 1, 1000, str(Path(d) / "none")))
+            self.assertFalse(webui.peer_uid_ok(("::1", 0xC350), 0x224A, 1001, str(f)))
+            self.assertFalse(webui.peer_uid_ok(("not-an-ip", 1), 1, 1000, str(f)))
+            # tcp6（IPv4 射影）にだけ接続がある場合も見つけて uid を照らす
+            g = Path(d) / "t6" / "tcp"
+            g.parent.mkdir()
+            Path(str(g) + "6").write_text(head + "   0: 0000000000000000FFFF00000100007F:C350 0000000000000000FFFF00000100007F:224A 01 00000000:00000000 00:00000000 00000000  1001        0 5 1 0\n")
+            self.assertTrue(webui.peer_uid_ok(("127.0.0.1", 0xC350), 0x224A, 1001, str(g)))
+            self.assertFalse(webui.peer_uid_ok(("127.0.0.1", 0xC350), 0x224A, 1000, str(g)))
 
     def test_inference_key_is_not_a_login(self):
         """目的: 推論 PC 用の鍵（Authorization: Bearer）を付けても画面の認可にならない。CSRF の無い書き換えは鍵つきでも 403。
@@ -286,7 +296,7 @@ class UnitTests(unittest.TestCase):
         self.assertNotIn("0.0.0.0", sock)
         self.assertIn("MemoryMax=64M", svc)
         self.assertIn("Requires=controldeck-node-ui.socket", svc)
-        self.assertRegex(svc, r"ExecStart=/usr/bin/python3 -I -S %h/controldeck-node/current/webui\.py .*--idle 300")
+        self.assertRegex(svc, r"ExecStart=/usr/bin/python3 -I -S -c 'import sys; sys\.path\.insert\(0, \"%h/controldeck-node/current\"\); import webui; sys\.exit\(webui\.main\(\)\)' .*--idle 300")
         self.assertNotIn("[Install]", svc)
         self.assertNotIn("controldeck-node.service", svc.replace("controldeck-node-ui", ""))
         desk = (self.home / ".local/share/applications/controldeck-node.desktop").read_text()

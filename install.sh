@@ -273,6 +273,14 @@ with tarfile.open(tar, "r:gz") as t:
 PY
 }
 
+# 置いた版のバイトコード（__pycache__）を先に作る（初回の起動でコンパイルの作業の頁を持たず、起動も速い・docs/ISSUES.md #28）。
+# 署名の確認（manifest）は tar.gz に対するもので、これは確認の後に手元で作る物なので対象外。作れなくても入れる（Python は起動のときに自分で作る・
+# 書けなくても import は失敗しない）。Python の版が上がって古くなっても、版のフォルダは利用者の物なので次の起動で書き直される（ファイル名に cpython-3xx が付く）。
+compile_release() {
+  local py=/usr/bin/python3; [ -x "$py" ] || py=python3
+  "$py" -I -S -m compileall -q -f "$1" >/dev/null 2>&1 || echo "注意: バイトコードを作れませんでした（起動は初回だけ遅くメモリが多め）: $1" >&2
+}
+
 # $1 = 版の中身のフォルダ（nodeagent.py を含む）。releases/<版> へ置いて current を切り替える。前の版は previous に 1 つ残す。
 deploy_release() {
   local src="$1" ver; ver="$(src_version "$src")"
@@ -292,6 +300,7 @@ deploy_release() {
     [ -f "$dest.new/agentops.py" ] && chmod 644 "$dest.new/agentops.py"
     [ -f "$dest.new/webui.py" ] && chmod 644 "$dest.new/webui.py"
     rm -rf "$dest"; mv "$dest.new" "$dest"
+    compile_release "$dest"
     if [ -n "$cur" ]; then ln -sfn "releases/$cur" "$APP/previous.new" && mv -T "$APP/previous.new" "$APP/previous"; fi
     ln -sfn "releases/$ver" "$APP/current.new" && mv -T "$APP/current.new" "$APP/current"
   else
@@ -342,8 +351,10 @@ Environment=XDG_RUNTIME_DIR=%t
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
 Environment=MALLOC_ARENA_MAX=2
 ExecStartPre=/bin/bash %h/controldeck-node/guard.sh pre
-# -I -S: site・利用者の site-packages を読まない（標準ライブラリだけ・起動が軽い）
-ExecStart=/usr/bin/python3 -I -S %h/controldeck-node/current/nodeagent.py run --config %h/.config/controldeck-node/config.json
+# -I -S: site・利用者の site-packages を読まない（標準ライブラリだけ・起動が軽い）。
+# モジュールとして import して起動する（スクリプトの直接起動はコンパイルの作業の頁が残り RssAnon が約 8 MB 多い・docs/ISSUES.md #28）。
+# -I は sys.path にスクリプトのフォルダを入れないので、絶対パスの current を自分で先頭へ入れる（cwd は使わない）。引数は -c の後ろがそのまま sys.argv[1:]
+ExecStart=/usr/bin/python3 -I -S -c 'import sys; sys.path.insert(0, "%h/controldeck-node/current"); import nodeagent; sys.exit(nodeagent.main())' run --config %h/.config/controldeck-node/config.json
 Restart=on-failure
 RestartSec=5
 # 自動の再起動の途中では failed を経ず OnFailure を動かさない（StartLimit に達したときだけ動く。systemd 254 以降。古い systemd は
@@ -400,7 +411,7 @@ After=controldeck-node-ui.socket
 [Service]
 Type=simple
 Environment=XDG_RUNTIME_DIR=%t
-ExecStart=/usr/bin/python3 -I -S %h/controldeck-node/current/webui.py --config %h/.config/controldeck-node/config.json --idle 300
+ExecStart=/usr/bin/python3 -I -S -c 'import sys; sys.path.insert(0, "%h/controldeck-node/current"); import webui; sys.exit(webui.main())' --config %h/.config/controldeck-node/config.json --idle 300
 # 芯とは別の unit・別のメモリ（芯の上限 MemoryMax=128M とは数えない）
 MemoryMax=64M
 NoNewPrivileges=yes
