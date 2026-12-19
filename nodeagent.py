@@ -53,6 +53,13 @@ HOP = {"connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrad
 # SteamShine（Sunshine）の口は基準（既定 47989）からのずらし（src/network.cpp の map_port）: -5・0・+1・+2・+9・+10・+11・+21。mDNS 5353。
 STEAMSHINE_OFFSETS = (-5, 0, 1, 2, 9, 10, 11, 21)
 STEAMSHINE_BASE = 47989
+# ControlDeck は loopback でもこの見出しが無いと鍵を求める（security/localhost.py の is_loopback。ブラウザ経由の CSRF を塞ぐ印）。
+# 代理は依頼者の鍵を自分で確かめたうえで、上流へはこの印を自分で付ける（依頼者が送った同名の見出しは捨てる）。
+CD_LOCAL_HEADER = ("X-Requested-With", "ControlDeck")
+# 中継する依頼は全部「機密の印」を付ける（gateway.py の CONFIDENTIAL_HEADER）。ゲートウェイはこの印があると cloud: と RunPod へ出さず、
+# 手元のノードだけで処理する。ノードを「手元の LLM」として登録した司令塔の守る資料が、この中継からクラウドへ出ないための最後の層。
+CD_CONFIDENTIAL_HEADER = ("X-Control-Deck-Confidential", "1")
+CD_SET_HEADERS = (CD_LOCAL_HEADER, CD_CONFIDENTIAL_HEADER)
 # controldeck の中継で通す口（ControlDeck のゲートウェイ models_mgmt/gateway.py の /v1/*。モデル名は英数字と ._:- だけ）
 CD_PATHS = re.compile(r"/v1/(models(/[A-Za-z0-9][A-Za-z0-9._:-]{0,127}/load)?|status|embeddings|rerank|audio/transcriptions|audio/speech|node|chat/completions)")
 OPS_MAX = 2                      # 同時に起こす操作の処理の上限
@@ -332,10 +339,10 @@ def sd_notify(msg: str) -> bool:
         return False
 
 
-def http_get_raw(port: int, path: str, timeout: float = 2.0, method: str = "GET") -> tuple[int, bytes]:
-    """127.0.0.1 への小さな HTTP/1.0 の要求（http.client を読み込まない）。(状態, 本文)。"""
+def http_get_raw(port: int, path: str, timeout: float = 2.0, method: str = "GET", extra: str = "") -> tuple[int, bytes]:
+    """127.0.0.1 への小さな HTTP/1.0 の要求（http.client を読み込まない）。(状態, 本文)。extra は足す見出しの行（"K: V\\r\\n"）。"""
     with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
-        s.sendall(f"{method} {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n".encode())
+        s.sendall(f"{method} {path} HTTP/1.0\r\nHost: 127.0.0.1\r\n{extra}Content-Length: 0\r\n\r\n".encode())
         buf = bytearray()
         while len(buf) < 4 * 1024 * 1024:
             chunk = s.recv(65536)
@@ -463,7 +470,7 @@ class Supervisor:
     def _http_get(self, path: str, timeout: float = 2.0):
         if self.cd:      # path はゲートウェイの前置きからの相対（/status・/models）
             port, base = upstream_target(self.cfg)
-            return http_get_raw(port, base + path, timeout)
+            return http_get_raw(port, base + path, timeout, extra=f"{CD_LOCAL_HEADER[0]}: {CD_LOCAL_HEADER[1]}\r\n")
         return http_get_raw(self.cfg["swap"]["port"], path, timeout)
 
     def http_get_post(self, path: str) -> None:
@@ -489,7 +496,9 @@ class Supervisor:
                 code, body = self.http_get("/models", 2.0)
                 items = json.loads(body).get("data", []) if code == 200 else None
                 if isinstance(items, list):
-                    self.cd_available = sorted(str(i["id"]) for i in items if isinstance(i, dict) and "id" in i)
+                    # cloud: はゲートウェイの外（OpenRouter など）。このノードの LLM ではないので載せない
+                    self.cd_available = sorted(str(i["id"]) for i in items
+                                               if isinstance(i, dict) and "id" in i and not str(i["id"]).startswith("cloud:"))
             except (OSError, ValueError, AttributeError):
                 pass
 
@@ -497,7 +506,8 @@ class Supervisor:
         """controldeck: ゲートウェイへモデルの載せ替えを頼む（ゲートウェイは載るまで返さない。裏のスレッドで）。"""
         try:
             port, base = upstream_target(self.cfg)
-            http_get_raw(port, f"{base}/models/{model}/load", float(self.cfg["start_timeout"]), method="POST")
+            http_get_raw(port, f"{base}/models/{model}/load", float(self.cfg["start_timeout"]), method="POST",
+                         extra=f"{CD_LOCAL_HEADER[0]}: {CD_LOCAL_HEADER[1]}\r\n")
         except (OSError, ValueError):
             pass
         finally:
@@ -1278,8 +1288,8 @@ class AgentServer:
             return self._start_op(c, "logs", {"source": q.get("source", "agent"), "lines": q.get("lines", "200")})
         if p.startswith("/control/models"):
             return self._models(c)
-        if p == "/v1/models" and m == "GET" and not sup.cd:
-            return self._list_models(c)
+        if p == "/v1/models" and m == "GET":
+            return self._list_models_cd(c) if sup.cd else self._list_models(c)
         if p.startswith("/v1/") or p == "/v1":
             return self._proxy(c)
         if p.startswith("/control/"):
@@ -1411,6 +1421,14 @@ class AgentServer:
         audit(self.cfg, c.path, "denied", c.peer, reason="unknown_op")
         self._respond(c, 404, {"error": {"message": "not found", "type": "not_found"}})
 
+    def _list_models_cd(self, c: Conn) -> None:
+        """controldeck: ゲートウェイの一覧から cloud: を外した物（このノードで動く LLM だけ）を返す。"""
+        if self.sup.busy()[0]:
+            return self._busy_503(c)
+        loaded = set(self.sup.loaded)
+        data = [{"id": a, "object": "model", "owned_by": self.cfg["node_id"], "loaded": a in loaded} for a in self.sup.cd_available]
+        self._respond(c, 200, {"object": "list", "data": data})
+
     def _list_models(self, c: Conn) -> None:
         """置いてある全部を返し、読み込み済みに loaded の印を付ける。busy のときは 503（ゲートウェイが外す）。"""
         if self.sup.busy()[0]:
@@ -1502,6 +1520,11 @@ class AgentServer:
                 model = json.loads(bytes(c.body)).get("model")
             except (ValueError, AttributeError):
                 model = None
+        if sup.cd and isinstance(model, str) and model.startswith("cloud:"):
+            # このノードは手元の LLM として登録される。ゲートウェイ越しにクラウドへ出す道を開けない（機密の印と二重の守り）
+            audit(cfg, c.path, "denied", c.peer, reason="cloud_model", model=model[:120])
+            return self._respond(c, 403, {"error": {"message": "このノードは手元の LLM だけを中継します（cloud: のモデルは使えません）",
+                                                    "type": "refused", "code": "local_only"}})
         held = sup.block_switch(model)
         if held:   # 切り替えた直後は別のモデルへ替えない。ゲートウェイは別のノードへ回せる
             body = {"error": {"message": "切り替えに時間がかかります（直前に別のモデルへ切り替えたばかり）", "type": "node_busy",
@@ -1521,7 +1544,10 @@ class AgentServer:
             return self._busy_503(c)   # 上流に届かない（止まった直後）。開始前なのでゲートウェイは次へ回せる
         up.setblocking(False)
         hdrs = [f"{c.method} {target} HTTP/1.0", f"Host: 127.0.0.1:{port}", "Connection: close"]
-        hdrs += [f"{k}: {v}" for k, v in c.headers.items() if k not in HOP]
+        own = {k.lower() for k, _ in CD_SET_HEADERS} if sup.cd else set()
+        hdrs += [f"{k}: {v}" for k, v in c.headers.items() if k not in HOP and k not in own]
+        if sup.cd:
+            hdrs += [f"{k}: {v}" for k, v in CD_SET_HEADERS]
         hdrs.append(f"Content-Length: {len(c.body)}")
         c.up, c.up_out = up, ("\r\n".join(hdrs) + "\r\n\r\n").encode() + bytes(c.body)
         c.body = bytearray()

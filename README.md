@@ -84,13 +84,16 @@ install.sh は /etc/os-release の ID が `steamos` なら steamos、それ以�
 - **controldeck の中継（当面の推奨）**: 推論 PC で ControlDeck（既定 :8765）が Strata・Radiance（podman）・llama.cpp（ROCm）などのランタイムと GPU の取り合いを管理している間。
   代理は llama-swap も llama-server も起こさず、`/v1/*` の決まった口だけを ControlDeck のゲートウェイ（`http://127.0.0.1:8765/api/v1/llm/v1`）へそのまま中継する。取得するものは無く、GPU を取り合わない。
   入れ方: `install.sh install --upstream controldeck`（設定に `"profile":"linux","upstream":{"mode":"controldeck"}` が入る。`upstream.url` で宛先を変えられるが loopback の http だけ）。
-  ゲートウェイは loopback から鍵が要らない（ControlDeck の `gateway.py` の `_authorize`）ので上流の鍵は持たない。外への口（鍵・TLS・/health・/status・/diag・/control/*）は今までどおりで、依頼者の Authorization は上流へ渡さない。
+  ゲートウェイは loopback で `X-Requested-With: ControlDeck` の付いた依頼には鍵を求めない（ControlDeck の `security/localhost.py`。この見出しが無いと 401。代理が付ける）ので上流の鍵は持たない。外への口（鍵・TLS・/health・/status・/diag・/control/*）は今までどおりで、依頼者の Authorization は上流へ渡さない。
+  **手元の LLM だけを出す**: ゲートウェイはクラウド（`cloud:` の OpenRouter など）や RunPod へも転送できる。代理は中継する依頼に機密の印（`X-Control-Deck-Confidential: 1`）を付けてゲートウェイにクラウドと RunPod を断らせ、`/v1/models` から `cloud:` を外し、`cloud:` の依頼を 403 `local_only` で断る。司令塔がこのノードを「手元」（trust=home_lan）として守る資料を送っても、ここからクラウドへ出ない。
   `/control/models` は一覧と load（ゲートウェイの `/models/{m}/load`）だけ。登録・消去・解放は 409 `unsupported`（ControlDeck 側で行う）。
 - **llama-swap（従来の形）**: 将来、司令塔を Mac mini へ移して推論 PC が API サーバだけになったあと。代理が ROCm か Vulkan の llama.cpp を llama-swap 経由で動かす（取得の手順は `install.sh plan`）。
   ControlDeck のランタイムが GPU を持っている間は使わない（取り合いになる）。
 
 **確かめた事実と推測**（2026-12-19）
-- 確かめた: ゲートウェイの口と loopback の認証の扱いは ControlDeck の `backend/app/models_mgmt/gateway.py` を読んだ。偽のゲートウェイでの中継・SSE・断り・/status は試験で確かめた。
+- 確かめた: ゲートウェイの口と loopback の認証の扱いは ControlDeck の `backend/app/models_mgmt/gateway.py`・`security/localhost.py` を読んだ。偽のゲートウェイでの中継・SSE・断り・/status は試験で確かめた。
+- 実機（2026-12-19・推論 PC の Ubuntu 24.04・本番の ControlDeck を上流に・127.0.0.1:18791 で一時に起動）: /status（upstream.healthy=true・loaded に Strata のモデル）・/v1/models・鍵なしは 401・決まっていない口は 404・チャットの中継（SSE）を確かめた。
+  このとき見つけて直した: ① X-Requested-With が無くゲートウェイが 401 を返した ② 中継した一覧に `cloud:` のモデルが混じっていた（守る資料がクラウドへ出る道）。
 - 推測（Ubuntu の実機で未確認）: `ubuntu-rocm` を含む llama.cpp の配布ビルドがあるか（無ければ `-DGGML_HIP=ON -DAMDGPU_TARGETS=gfx1201` で作る。R9700 = gfx1201 は利用者の機械の情報）。
   user の systemd（linger 有効）で電源の操作が polkit に通るか（断られたら今までどおり `power_failed`。sudo は使わない）。一覧は docs/ISSUES.md。
 

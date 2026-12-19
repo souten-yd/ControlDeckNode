@@ -12,6 +12,7 @@ import http.server
 import json
 import subprocess
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -40,16 +41,29 @@ class Gateway(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(json.dumps(obj).encode())
 
+    def _local_ok(self):
+        """本物のゲートウェイと同じく、loopback でも X-Requested-With: ControlDeck が無ければ 401（2026-12-19 実機で見落とした点）。"""
+        if self.headers.get("X-Requested-With") == "ControlDeck":
+            return True
+        self.send_response(401)
+        self.end_headers()
+        self.wfile.write(b'{"detail":"bad key"}')
+        return False
+
     def do_GET(self):
         self._rec()
+        if not self._local_ok():
+            return
         if self.path.endswith("/status"):
             return self._json({"active_requests": 0, "loaded": ["qwen"], "now": 1.0})
         if self.path.endswith("/models"):
-            return self._json({"object": "list", "data": [{"id": "qwen"}, {"id": "gemma"}]})
+            return self._json({"object": "list", "data": [{"id": "qwen"}, {"id": "gemma"}, {"id": "cloud:openrouter/x/y"}]})
         self._json({"ok": 1})
 
     def do_POST(self):
         self._rec()
+        if not self._local_ok():
+            return
         if self.path.endswith("/load"):
             return self._json({"ok": True})
         self.send_response(200)
@@ -154,10 +168,10 @@ class ControlDeckUpstreamTests(CdCase):
         m, p, h, b = Gateway.log[-1]
         self.assertEqual((m, p), ("POST", BASE + "/chat/completions"))
         self.assertNotIn("Authorization", h)
+        # 本物のゲートウェイは loopback でも X-Requested-With: ControlDeck が無ければ 401（2026-12-19 実機で発覚）。代理が 1 つだけ付ける
+        self.assertEqual([v for k, v in h.items() if k.lower() == "x-requested-with"], ["ControlDeck"])
+        self.assertEqual([v for k, v in h.items() if k.lower() == "x-control-deck-confidential"], ["1"])
         self.assertEqual(json.loads(b)["model"], "qwen")
-        code, _, data = self.req("GET", "/v1/models?x=1")
-        self.assertEqual(code, 200)
-        self.assertIn(BASE + "/models?x=1", self.paths("GET"))
         self.assertEqual(self.started, [])           # 子プロセスを起こしていない
         self.assertEqual(self.req("POST", "/v1/chat/completions", {}, key="wrong")[0], 401)
 
@@ -270,3 +284,31 @@ class InstallProfileTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ControlDeckLocalOnlyTests(CdCase):
+    def test_cloud_models_are_hidden_and_refused(self):
+        """目的: 中継の形では、ゲートウェイの cloud: のモデル（OpenRouter など）を一覧に出さず、名指しの依頼も上流へ送らずに断る。
+        依頼者が機密の印を偽って「0」を送っても、代理は自分の「1」だけを上流へ送る。
+        根拠: 2026-12-19 推論 PC の実機で、中継した /v1/models に cloud: が混じっていた。このノードを手元の LLM として登録した
+        司令塔の守る資料が、中継からクラウドへ出る道になる（own-ideas-local-llm-only の決まり）。"""
+        deadline = time.time() + 10
+        ids: list = []
+        while time.time() < deadline:
+            code, _, data = self.req("GET", "/v1/models")
+            ids = [m["id"] for m in json.loads(data)["data"]] if code == 200 else []
+            if ids:
+                break
+            time.sleep(0.2)
+        self.assertEqual(sorted(ids), ["gemma", "qwen"])
+        n = len(Gateway.log)
+        code, _, data = self.req("POST", "/v1/chat/completions", {"model": "cloud:openrouter/x/y", "stream": False})
+        self.assertEqual(code, 403)
+        self.assertEqual(json.loads(data)["error"]["code"], "local_only")
+        self.assertFalse([e for e in Gateway.log[n:] if e[0] == "POST"])      # 上流へ送っていない
+        Gateway.release.set()
+        code, _, _ = self.req("POST", "/v1/chat/completions", {"model": "qwen", "stream": False},
+                              headers={"X-Control-Deck-Confidential": "0"})
+        self.assertEqual(code, 200)
+        h = [e for e in Gateway.log if e[0] == "POST"][-1][2]
+        self.assertEqual([v for k, v in h.items() if k.lower() == "x-control-deck-confidential"], ["1"])
