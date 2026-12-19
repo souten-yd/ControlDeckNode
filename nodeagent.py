@@ -34,7 +34,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gamedetect  # noqa: E402
 
-__version__ = "0.4.0"  # 版の置き場はここ 1 か所（packaging/package.py と Release のタグ v<版> がこれを読む）
+__version__ = "0.4.1"  # 版の置き場はここ 1 か所（packaging/package.py と Release のタグ v<版> がこれを読む）
 def _installed_version() -> str:
     """版のフォルダの VERSION（パッケージが書く。開発用の版 <版>-dev.<時刻> もここ）。無ければ __version__。"""
     try:
@@ -48,6 +48,8 @@ def _installed_version() -> str:
 VERSION = _installed_version()
 SCHEMA = "controldeck-node/1"
 HERE = os.path.dirname(os.path.abspath(__file__))
+# 必要時起動の操作もモジュールとして import して起こす（スクリプトの直接起動より最大の RSS が約 2 MB・起動が約 4 ms 小さい・docs/ISSUES.md #28）。HERE は argv[1]（絶対パス）
+AGENTOPS_CODE = "import sys; sys.path.insert(0, sys.argv[1]); import agentops; sys.exit(agentops.main(sys.argv[2:]))"
 HOP = {"connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "proxy-authorization", "proxy-authenticate", "host",
        "authorization", "content-length"}
 # SteamShine（Sunshine）の口は基準（既定 47989）からのずらし（src/network.cpp の map_port）: -5・0・+1・+2・+9・+10・+11・+21。mDNS 5353。
@@ -846,31 +848,72 @@ class Supervisor:
         os.makedirs(self.state_dir, exist_ok=True)
         return os.path.join(self.state_dir, "llama-server.log")
 
-    def _descendants(self, root_pid: int) -> list[int]:
-        """root_pid の子孫（/proc の ppid をたどる）。本物の /proc のときだけ（試験の模擬の木には本物のプロセスが対応しない）。"""
+    @staticmethod
+    def _starttime(pid: int) -> str | None:
+        """/proc/<pid>/stat の starttime（22 番目。boot からの clock tick）。pid の使い回しを見分ける「同じプロセスか」の印。消えていれば None。"""
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                return f.read().rsplit(")", 1)[1].split()[19]
+        except (OSError, IndexError):
+            return None
+
+    def _descendants(self, roots: list[int]) -> dict[int, str]:
+        """roots の子孫（/proc の ppid をたどる）を {pid: starttime} で返す。本物の /proc のときだけ（試験の模擬の木には本物のプロセスが対応しない）。"""
         if self.proc_root != "/proc":
-            return []
+            return {}
         procs = gamedetect.scan_processes("/proc")
         kids: dict[int, list[int]] = {}
         for q in procs:
             kids.setdefault(q.ppid, []).append(q.pid)
-        out, todo = [], [root_pid]
+        out: dict[int, str] = {}
+        todo, seen = list(roots), set(roots)
         while todo:
             for k in kids.get(todo.pop(), ()):
-                if k not in out:
-                    out.append(k)
+                if k not in seen:
+                    seen.add(k)
+                    st = self._starttime(k)
+                    if st is not None:
+                        out[k] = st
                     todo.append(k)
         return out
 
+    def _refresh_kids(self, p, kids: dict[int, str]) -> None:
+        """子孫の一覧に、いま増えた分を足す。根は、まだ生きている自分の子（回収前なので pid は使い回されない）と、starttime が同じままの既知の子孫。
+        親が先に死んで孫が init に引き取られていても、既知の子孫の下をたどれば拾える。"""
+        roots = ([p.pid] if p is not None and p.poll() is None else []) + [k for k, st in kids.items() if self._starttime(k) == st]
+        kids.update(self._descendants(roots))
+
     @staticmethod
-    def _alive(pid: int) -> bool:
+    def _alive(pid: int, start: str | None = None) -> bool:
+        """pid が生きている（ゾンビでない）か。start を渡したときは starttime も同じときだけ（使い回された別のプロセスは「生きていない」）。"""
         try:
             with open(f"/proc/{pid}/stat") as f:
-                return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+                rest = f.read().rsplit(")", 1)[1].split()
+            return rest[0] != "Z" and (start is None or rest[19] == start)
         except (OSError, IndexError):
             return False
 
-    def _kill_tree(self, p, sig: int, kids: list[int]) -> None:
+    def _signal_same(self, pid: int, start: str, sig: int) -> None:
+        """starttime が記録と同じプロセスにだけ信号を送る（使い回された pid の別のプロセスを止めない）。pidfd があれば確かめから送るまでの隙も無い。"""
+        fd = -1
+        try:
+            fd = os.pidfd_open(pid)
+        except (AttributeError, OSError):
+            fd = -1
+        try:
+            if self._starttime(pid) != start:
+                return
+            if fd >= 0:
+                signal.pidfd_send_signal(fd, sig)
+            else:
+                os.kill(pid, sig)
+        except (OSError, AttributeError):
+            pass
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
+    def _kill_tree(self, p, sig: int, kids: dict[int, str]) -> None:
         try:
             os.killpg(p.pid, sig)
         except (OSError, AttributeError):
@@ -878,11 +921,8 @@ class Supervisor:
                 p.send_signal(sig)
             except (OSError, AttributeError):
                 pass
-        for k in kids:                       # プロセスグループの外へ出た子孫（llama-swap の下の llama-server など）
-            try:
-                os.kill(k, sig)
-            except OSError:
-                pass
+        for k, st in kids.items():           # プロセスグループの外へ出た子孫（llama-swap の下の llama-server など）。starttime が同じものだけ
+            self._signal_same(k, st, sig)
 
     def _yield_child(self, reason: str) -> None:
         """ゲーム・配信・電源のために推論の子を手早く止める。実運転では別のスレッドで行い、tick と見張り（watchdog）を止めない。"""
@@ -906,7 +946,7 @@ class Supervisor:
         killed = False
         if p is not None and p.poll() is None:
             yc = self.cfg["yield"]
-            kids = self._descendants(p.pid) if fast else []
+            kids = self._descendants([p.pid]) if fast else {}
             if fast:
                 self._post_timeout = float(yc["unload_timeout_s"])
             try:   # 先に全モデルを外させる（子の llama-server まで確実に止める）。届かなくても続ける
@@ -921,9 +961,11 @@ class Supervisor:
             wait = float(yc["term_wait_s"]) if fast else float(self.cfg["stop_timeout"])
             deadline = time.monotonic() + wait
             step = 0.02 if fast else 0.1
-            while time.monotonic() < deadline and (p.poll() is None or any(self._alive(k) for k in kids)):
+            while time.monotonic() < deadline and (p.poll() is None or any(self._alive(k, st) for k, st in kids.items())):
                 time.sleep(step)
-            if p.poll() is None or any(self._alive(k) for k in kids):  # TERM で止まらなければ KILL（自分の子と子孫だけ）
+            if fast:                   # SIGTERM を待つ間に生まれた子孫も落とさない（KILL の直前にもう一度たどる）
+                self._refresh_kids(p, kids)
+            if p.poll() is None or any(self._alive(k, st) for k, st in kids.items()):  # TERM で止まらなければ KILL（自分の子と子孫だけ）
                 killed = True
                 self._kill_tree(p, signal.SIGKILL, kids)
                 marks["kill_s"] = round(time.monotonic() - t0, 3)
@@ -1350,7 +1392,7 @@ def start_op_process(cfg: dict, op: str, payload: dict, *, detached: bool = Fals
 
     data = json.dumps({**payload, "config": cfg.get("_config_path", ""), "state_dir": os.path.expanduser(cfg["state_dir"]),
                        "agent_dir": HERE, "version": VERSION}).encode()
-    p = subprocess.Popen([sys.executable, "-I", "-S", os.path.join(HERE, "agentops.py"), op], stdin=subprocess.PIPE,
+    p = subprocess.Popen([sys.executable, "-I", "-S", "-c", AGENTOPS_CODE, HERE, op], stdin=subprocess.PIPE,
                          stdout=subprocess.DEVNULL if detached else subprocess.PIPE, stderr=subprocess.DEVNULL,
                          start_new_session=True, close_fds=True)
     try:

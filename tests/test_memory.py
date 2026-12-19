@@ -3,7 +3,7 @@
 
 目的: ゲーム用 PC の RAM・CPU を取り合わないよう、常駐の芯が軽いままであること（RSS・スレッドは輪と見張りの 2 本だけ）。
 根拠: 2026-12-19 利用者の依頼「…診断・メモリ軽量・SteamShine と競合しない」（メモリ軽量）。README の目安は約 20MB。
-環境変数: RSS_WAIT（起動後に待つ秒数・既定 3）。RSS_ANON_BUDGET_MB（RssAnon の目標・既定 16）。RSS_CEILING_MB（VmRSS の天井・既定 30）。
+環境変数: RSS_WAIT（起動後に待つ秒数・既定 3）。RSS_ANON_BUDGET_MB（RssAnon の目標・既定 12）。RSS_CEILING_MB（VmRSS の天井・既定 24）。
 注意: 2026-12-19 の実測（Ubuntu の python3.12・TLS あり）は VmRSS 約 25MB ＝ RssAnon 約 12.5MB（代理だけが持つ分）＋RssFile 約 12.5MB（共有の頁）。
 """
 import importlib.util
@@ -20,8 +20,8 @@ measure = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(measure)
 
 RSS_WAIT = float(os.environ.get("RSS_WAIT", "3"))
-ANON_BUDGET_MB = float(os.environ.get("RSS_ANON_BUDGET_MB", "16"))
-CEILING_MB = float(os.environ.get("RSS_CEILING_MB", "30"))
+ANON_BUDGET_MB = float(os.environ.get("RSS_ANON_BUDGET_MB", "12"))
+CEILING_MB = float(os.environ.get("RSS_CEILING_MB", "24"))
 
 
 class MemoryTests(unittest.TestCase):
@@ -53,14 +53,14 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(self.status["Threads"], 2)
 
     def test_rss_anon_under_budget(self):
-        """目的: 代理だけが持つ分（RssAnon）が目標（既定 16MB。実測 約 12.5MB＋揺れ）未満。RssFile は libpython・libssl などの共有の頁で他と共有される。
+        """目的: 代理だけが持つ分（RssAnon）が目標（既定 12MB。モジュール起動の実測 開発機 約 7.9MB・Steam Deck 約 9.7MB＋揺れ。スクリプト起動は約 15.9MB だった・docs/ISSUES.md #28）未満。RssFile は libpython・libssl などの共有の頁で他と共有される。
         根拠: 2026-12-19 利用者の依頼（メモリ軽量）。"""
         mb = self.status["RssAnon"] / 1024
         print(f"\n[memory] RssAnon={mb:.1f}MB RssFile={self.status['RssFile'] / 1024:.1f}MB VmRSS={self.status['VmRSS'] / 1024:.1f}MB Threads={self.status['Threads']}")
         self.assertLess(mb, ANON_BUDGET_MB, f"RssAnon={mb:.1f}MB")
 
     def test_rss_under_ceiling(self):
-        """目的: VmRSS（RssAnon＋RssFile）が天井（既定 30MB）未満（悪化の止め）。
+        """目的: VmRSS（RssAnon＋RssFile）が天井（既定 24MB。実測 約 20MB）未満（悪化の止め）。
         根拠: 2026-12-19 利用者の依頼（メモリ軽量）。"""
         mb = self.status["VmRSS"] / 1024
         self.assertLess(mb, CEILING_MB, f"VmRSS={mb:.1f}MB")

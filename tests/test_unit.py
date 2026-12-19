@@ -42,7 +42,8 @@ class UnitContentTests(unittest.TestCase):
                        "MemoryHigh=", "MemoryMax=", "Environment=XDG_RUNTIME_DIR=%t", "Environment=DBUS_SESSION_BUS_ADDRESS=", "Restart=on-failure"):
             self.assertIn(needle, u)
         self.assertRegex(u, r"ExecStartPre=/bin/bash %h/controldeck-node/guard\.sh pre")
-        self.assertRegex(u, r"ExecStart=/usr/bin/python3 -I -S %h/controldeck-node/current/nodeagent\.py run --config %h/\.config/controldeck-node/config\.json")
+        # モジュール起動（#28）: -I -S -c で current の絶対パスを path に入れて import し、引数は -c の後ろ
+        self.assertRegex(u, r"ExecStart=/usr/bin/python3 -I -S -c 'import sys; sys\.path\.insert\(0, \"%h/controldeck-node/current\"\); import nodeagent; sys\.exit\(nodeagent\.main\(\)\)' run --config %h/\.config/controldeck-node/config\.json")
         self.assertIn("guard.sh recover", INSTALL)                      # recover の unit
         self.assertRegex(INSTALL, r"WantedBy=default\.target")
         # ガードの機構: guard.sh の連続（10 分に 3 回）が StartLimit（10 分に 5 回）より先に効く

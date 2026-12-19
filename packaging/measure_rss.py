@@ -28,6 +28,8 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 AGENT = os.path.join(os.path.dirname(HERE), "nodeagent.py")
 KEY = "cdn-measure-rss"
+# unit の ExecStart と同じ起動（モジュールとして import。スクリプトの直接起動より RssAnon が小さい・docs/ISSUES.md #28）。MEASURE_SCRIPT=1 で従来のスクリプト起動を測る
+MODULE_CODE = 'import sys; sys.path.insert(0, "{dir}"); import nodeagent; sys.exit(nodeagent.main())'
 
 
 def free_port() -> int:
@@ -87,7 +89,8 @@ def start_agent(tmp: str, tls: str = "self-signed"):
         nodeagent.ensure_cert(state, ["127.0.0.1", "localhost"])
     env = {"HOME": home, "PATH": empty, "LANG": "C.UTF-8"}
     with open(os.path.join(tmp, "agent.log"), "wb") as log:     # 子へは dup されるので親の側は閉じる（ResourceWarning を出さない）
-        p = subprocess.Popen([sys.executable, "-I", "-S", AGENT, "run", "--config", conf], env=env, stdout=log, stderr=subprocess.STDOUT,
+        launch = [AGENT] if os.environ.get("MEASURE_SCRIPT") else ["-c", MODULE_CODE.format(dir=os.path.dirname(AGENT))]
+        p = subprocess.Popen([sys.executable, "-I", "-S", *launch, "run", "--config", conf], env=env, stdout=log, stderr=subprocess.STDOUT,
                              start_new_session=True, preexec_fn=_unblock_sigterm)
     return p, port
 

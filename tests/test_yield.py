@@ -125,6 +125,49 @@ class StubbornChildTests(unittest.TestCase):
         time.sleep(0.1)
         self.assertFalse(nodeagent.Supervisor._alive(self.grand))
 
+    def test_grandchild_born_during_term_wait_is_killed(self):
+        """目的: SIGTERM を待つ間に子が産んだ孫（別のセッション・SIGTERM を無視）も、SIGKILL の直前にもう一度たどって全部消す。
+        根拠: docs/ISSUES.md #29（止め始めた時点の子孫の一覧だけに SIGKILL を送り、待つ間に生まれた子孫が残った）。"""
+        pidfile = self.tmp / "grand.pid"
+        code = ("import signal,subprocess,sys,time\n"
+                "G=" + repr(STUBBORN) + "\n"
+                "def h(*a):\n"
+                "    g=subprocess.Popen([sys.executable,'-c',G],start_new_session=True)\n"
+                "    open(" + repr(str(pidfile)) + ",'w').write(str(g.pid))\n"
+                "signal.signal(signal.SIGTERM,h)\n"
+                "signal.pthread_sigmask(signal.SIG_UNBLOCK,{signal.SIGTERM})\n"      # 呼び出し元が SIGTERM をブロックしていても届くように
+                "print('ready',flush=True)\n"
+                "while True: time.sleep(1)\n")
+        p = subprocess.Popen([sys.executable, "-c", code], start_new_session=True, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: (p.poll() is None and p.kill(), p.wait()))
+        p.stdout.readline()
+        self.sup.proc, self.sup.server_state = p, "running"
+        self.sup.proc_root = "/proc"
+        self.sup._yield_child("gaming")
+        self.assertTrue(pidfile.exists())
+        grand = int(pidfile.read_text())
+        self.addCleanup(lambda: os.kill(grand, signal.SIGKILL) if nodeagent.Supervisor._alive(grand) else None)
+        time.sleep(0.2)
+        self.assertFalse(nodeagent.Supervisor._alive(grand))
+        self.assertIsNotNone(p.poll())
+
+    def test_reused_pid_is_not_killed(self):
+        """目的: 記録した starttime と違う（pid が使い回された）プロセスには信号を送らず、「生きている」とも数えない。
+        根拠: docs/ISSUES.md #29（待つ間に pid が使い回されると別のプロセスを止めるおそれ）。"""
+        bystander = subprocess.Popen([sys.executable, "-c", STUBBORN], start_new_session=True)
+        self.addCleanup(lambda: (bystander.poll() is None and bystander.kill(), bystander.wait()))
+        time.sleep(0.3)
+        real = nodeagent.Supervisor._starttime(bystander.pid)
+        self.assertIsNotNone(real)
+        stale = {bystander.pid: str(int(real) + 12345)}         # 「同じ pid の、別の（死んだ）プロセス」の記録
+        self.assertFalse(nodeagent.Supervisor._alive(bystander.pid, stale[bystander.pid]))
+        self.assertTrue(nodeagent.Supervisor._alive(bystander.pid, real))
+        self.sup._kill_tree(subprocess.Popen([sys.executable, "-c", "pass"]), signal.SIGKILL, stale)
+        time.sleep(0.2)
+        self.assertIsNone(bystander.poll())                       # 別のプロセスは無事
+        self.sup._kill_tree(subprocess.Popen([sys.executable, "-c", "pass"]), signal.SIGKILL, {bystander.pid: real})
+        self.assertIsNotNone(bystander.wait(5))                   # starttime が合えば止める
+
     def test_realtime_stop_does_not_block_tick(self):
         """目的: 実運転では明け渡しは別のスレッドで進み、tick（見張り）は待たずに返る。
         根拠: 2026-12-19 利用者の決定（止める処理で tick と watchdog を止めない）。0.3.1 は _stop が tick の中で待った。"""

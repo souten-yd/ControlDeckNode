@@ -246,7 +246,8 @@ class InstallPkgTests(PkgBase):
         self.assertTrue((app / "releases" / v1 / "nodeagent.py").is_file())
         self.assertTrue(os.readlink(app / "current") == f"releases/{v1}" and not (app / "previous").exists())
         unit = (self.home / ".config/systemd/user/controldeck-node.service").read_text()
-        self.assertIn("ExecStart=/usr/bin/python3 -I -S %h/controldeck-node/current/nodeagent.py run", unit)
+        self.assertIn("ExecStart=/usr/bin/python3 -I -S -c 'import sys; sys.path.insert(0, \"%h/controldeck-node/current\"); import nodeagent; sys.exit(nodeagent.main())' run", unit)
+        self.assertTrue(any((app / "releases" / v1 / "__pycache__").glob("nodeagent.*.pyc")))   # install が pyc を作る（#28）
         conf = self.home / ".config/controldeck-node/config.json"
         cert_dir = self.home / ".local/share/controldeck-node"
 
@@ -313,6 +314,25 @@ class InstallPkgTests(PkgBase):
         self.sh([SRC / "install.sh", "install"])
         self.assertFalse((self.app / "agent").exists())
         self.assertEqual(os.readlink(self.app / "current"), f"releases/{pkg.read_version(SRC)}")
+
+
+class ModuleStartTests(unittest.TestCase):
+    def test_module_start_works_without_writable_pycache(self):
+        """目的: unit と同じモジュール起動（-I -S -c で絶対パスを path へ）が引数を受け取り、版のフォルダが書けなくても（pyc を書けなくても）失敗しない。
+        根拠: docs/ISSUES.md #28（スクリプト起動から import 起動へ。Python の版が上がった・書けない場所でも起動を止めない）。"""
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "rel"
+            d.mkdir()
+            for f in ("nodeagent.py", "gamedetect.py"):
+                shutil.copy2(SRC / f, d / f)
+            d.chmod(0o555)
+            try:
+                code = f'import sys; sys.path.insert(0, "{d}"); import nodeagent; sys.exit(nodeagent.main())'
+                r = subprocess.run(["python3", "-I", "-S", "-c", code, "version"], capture_output=True, text=True, cwd="/", timeout=30)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout.strip(), nodeagent.VERSION)
+            finally:
+                d.chmod(0o755)
 
 
 if __name__ == "__main__":
