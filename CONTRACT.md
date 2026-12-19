@@ -52,6 +52,7 @@
 `reason` は `gaming`（Steam の reaper SteamLaunch）・`streaming`（SteamShine の配信）・`power`（電源の操作中）・`manual`・`loading`・`server_down`（部品はあるのに推論サーバが動いていない）・`not_installed`（部品が置かれていない）。
 `not_installed` のとき `server.state` も `not_installed`、`server.missing` に足りない部品（`llama-swap`・`llama-server`・`models`）。代理は部品が揃うまで推論の子の起動を試みず、10 秒に 1 回の確認で揃ったら起動する。
 モデルが 0 個でも芯は起動する（無いことは `/diag` の `warnings` と `not_installed`）。
+`resume_in_s`（0.3.1。任意の鍵）は、ゲーム・配信が終わって再開（クールダウン `resume_delay_s`・既定 120 秒の明け）まであと何秒か。続いている間・busy の理由が別のときは null。見本（contract_examples.json）には入れず、ControlDeck は無くても読める。
 ControlDeck は busy のノードへ振らず、開始前の 503（`X-Node-Busy`）は次の候補へ回し、ストリーム中の `node_busy` は再送しない。
 
 ### SteamShine の状態の口（読む側）

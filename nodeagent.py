@@ -7,7 +7,7 @@
 芯（常に動く・1 本の selectors の輪＋見張りの 1 本。接続ごとのスレッドは作らない）:
 - 受付の口 1 つ（鍵つき・TLS）。/v1/* は手元の llama-swap（127.0.0.1）へ中継。busy のときは 503（X-Node-Busy）で断る。
 - /status・/health・/control/events は芯が自分で答える（形は README.md「/status の形」）。
-- ゲーム中・配信中（SteamShine）の見張り（既定 2 秒ごと）: busy にし、走っている依頼を中断し、llama-swap を止めて GPU と RAM を返す。
+- ゲーム中・配信中（SteamShine）の見張り（/proc は poll_interval の 2 秒ごと・SteamShine の状態の口は 1 秒ごと）: busy にし、走っている依頼を中断し、llama-swap を止めて GPU と RAM を返す。
   終わって resume_delay（既定 120 秒）待ち、起こし直す。
 - 子（llama-swap・llama-server）の見張り: 応答なし・落ちた・メモリの枯渇で子だけを起こし直す（繰り返すなら一定時間あきらめて知らせる）。
 - systemd の見張り（Type=notify・WatchdogSec）へ ping。輪と見張りの両方が回っているときだけ送る。
@@ -34,7 +34,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gamedetect  # noqa: E402
 
-__version__ = "0.3.0"  # 版の置き場はここ 1 か所（packaging/package.py と Release のタグ v<版> がこれを読む）
+__version__ = "0.3.1"  # 版の置き場はここ 1 か所（packaging/package.py と Release のタグ v<版> がこれを読む）
 def _installed_version() -> str:
     """版のフォルダの VERSION（パッケージが書く。開発用の版 <版>-dev.<時刻> もここ）。無ければ __version__。"""
     try:
@@ -102,7 +102,7 @@ DEFAULTS: dict = {
     # SteamShine（同じ PC の配信のホスト）: 配信中はゲーム中と同じに扱う。serverinfo は SteamShine が動いているときだけ 10 秒に 1 回
     # 状態の口（https://127.0.0.1:<conf の port+1>/api/steamshine/v1/host/activity）が読めればそれが正本。読めないときだけ serverinfo。
     "steamshine": {"enabled": True, "serverinfo_url_port": 47989, "conf": "~/.config/steamshine/sunshine.conf",
-                   "activity_timeout_s": 1.5, "activity_poll_s": 2.0},
+                   "activity_timeout_s": 1.5, "activity_poll_s": 1.0},
     # 子の見張り: 応答なしが続いた・メモリが枯れた・落ちたら子だけ起こし直す。window の中で max_restarts を超えたら window だけあきらめる
     "child": {"health_fail_limit": 5, "min_mem_available_mb": 768, "max_restarts": 3, "restart_window_s": 600, "scope": True,
               "memory_max": ""},
@@ -511,6 +511,8 @@ class Supervisor:
                                  "serverinfo": {"last_try_at": None, "last_ok_at": None, "last_error": None}}
         self.boot_mono = time.monotonic()
         self.loop_beat = time.monotonic()
+        self._fast = False          # SteamShine が動き状態の口が読めている間 True（輪を activity_poll_s で回す。重い処理は poll_interval ごとのまま）
+        self._full_at = 0.0         # 重い処理（/proc の走査・ゲームの検出・推論の見張り）を最後にした時刻
         self.tick_beat = time.monotonic()
         self.lkg_marked = False
         self.detached: list = []                    # 手を離した操作の処理（終わったら回収する）
@@ -707,10 +709,10 @@ class Supervisor:
         return act
 
     def read_activity(self, now: float, fresh: bool = False) -> dict | None:
-        """状態の口を読む（間隔 activity_poll_s。読めなかった後は 10 秒あける。fresh=True は必ず読む）。読めなければ None。"""
+        """状態の口を読む（間隔 activity_poll_s・既定 1 秒。読めなかった後は 10 秒あける。fresh=True は必ず読む）。読めなければ None。"""
         at, act = self._activity
-        wait = float(self.cfg["steamshine"].get("activity_poll_s", 2.0)) if act is not None else 10.0
-        if fresh or now - at >= wait:
+        wait = float(self.cfg["steamshine"].get("activity_poll_s", 1.0)) if act is not None else 10.0
+        if fresh or now - at >= wait * 0.8:     # 輪の周期のゆらぎで 1 回飛ばして倍の遅れにならないよう、間隔の 8 割で足りる
             self._activity_err = None
             try:
                 act = self.fetch_activity()
@@ -748,8 +750,10 @@ class Supervisor:
         src["steamshine_running"] = running
         if not running:
             src["judged_by"] = "none"
+            self._fast = False
             return None
         act = self.read_activity(now)
+        self._fast = act is not None
         if act is not None:
             src["judged_by"] = "activity"
             busy = gamedetect.activity_streaming(act)
@@ -769,9 +773,26 @@ class Supervisor:
         return gamedetect.Game("steamshine", "steamshine", (), "配信中（SteamShine）") if busy else None
 
     # ---- 見張り
+    def next_wait(self) -> float:
+        """次の tick までの待ち。SteamShine の状態の口が読めている間だけ activity_poll_s（既定 1 秒）、ほかは poll_interval。"""
+        poll = float(self.cfg["poll_interval"])
+        return min(poll, float(self.cfg["steamshine"].get("activity_poll_s", 1.0))) if self._fast else poll
+
+    def _light_tick(self, now: float) -> bool:
+        """SteamShine の状態の口だけを 1 秒おきに読む軽い回。/proc の走査・推論の見張りなどは poll_interval ごとの重い回のまま。
+        配信が始まった（idle 以外・まだ配信中でない）ときだけ False を返し、呼ぶ側がすぐ重い回（GPU を空ける処理）へ進む。"""
+        self.tick_beat = time.monotonic()
+        act = self.read_activity(now)
+        if act is None:
+            return False
+        return not (gamedetect.activity_streaming(act) and self.game is None)
+
     def tick(self) -> None:
         with self.lock:
             now = self.clock()
+            if self._fast and self._full_at and now - self._full_at < float(self.cfg["poll_interval"]) * 0.9 and self._light_tick(now):
+                return
+            self._full_at = now
             self._ticks += 1
             procs = gamedetect.scan_processes(self.proc_root)
             found = gamedetect.detect_game(self.cfg["game"], self.proc_root, procs) if self.cfg["game"].get("enabled", True) else None
@@ -782,7 +803,8 @@ class Supervisor:
             if found:
                 self.last_game_seen = now
                 self._seen += 1
-                if self.game is None and self._seen >= self.cfg["enter_polls"]:
+                if self.game is None and (self._seen >= self.cfg["enter_polls"] or self.stream_src["judged_by"] == "activity" and found.source == "steamshine"):
+                    # 状態の口の starting・active は確かな知らせなので enter_polls を待たずにすぐ外し始める（enter_polls は /proc の取り違えを防ぐ物）
                     self.game, self.game_since = found, now
                     emit(self.cfg, "streaming_start" if found.source == "steamshine" else "game_start",
                          app_id=found.app_id, name=found.name)
@@ -918,8 +940,11 @@ class Supervisor:
         gpu = gamedetect.read_gpu(self.sys_root, self.cfg["gpu_vendor"]).as_dict()
         now = self.clock()
         resume_at = None
+        resume_in = None     # 再開（クールダウンの明け）まであと何秒。ゲーム・配信がまだ続いている間は None
         if self.game is not None and self.last_game_seen:
             resume_at = self.last_game_seen + self.cfg["resume_delay"]
+            if self._seen == 0:
+                resume_in = round(max(0.0, resume_at - now), 1)
         sw = self.cfg["swap"]
         avail = {} if self.cd else available_models(self.cfg)
         hold_until = self.switched_at + sw["hold_seconds"] if self.switched_at else None
@@ -930,7 +955,7 @@ class Supervisor:
             "upstream": {"mode": self.cfg["upstream"]["mode"], "healthy": self.server_state == "running"},
             "busy": busy, "reason": reason,
             "since": self.game_since if reason in ("gaming", "streaming") else None,
-            "resume_at": resume_at,
+            "resume_at": resume_at, "resume_in_s": resume_in, "resume_delay_s": self.cfg["resume_delay"],
             "game": self.game.as_dict() if self.game else None,
             "manual_disabled": self.manual_disabled(),
             "gpu": gpu,
@@ -1992,7 +2017,7 @@ def cmd_run(config_path: str) -> int:
             if wd_every and now - last_ping >= wd_every and now - sup.loop_beat < 20 and now - sup.tick_beat < 20:
                 sd_notify("WATCHDOG=1")
                 last_ping = now
-            stop.wait(min(cfg["poll_interval"], wd_every or cfg["poll_interval"]))
+            stop.wait(min(sup.next_wait(), wd_every or cfg["poll_interval"]))
 
     gc.collect()
     gc.freeze()      # 起動で作った物を以後の世代の見回りから外す（常駐の手間を減らす。閾値は既定のまま＝ため込まない）

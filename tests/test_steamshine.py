@@ -5,6 +5,7 @@
 根拠: 2026-12-19 利用者の依頼「…SteamShine と競合しない」。SteamShine は souten-yd/SteamShine（Sunshine をもとにした配信のホスト）。
 """
 import http.client
+import os
 import json
 import shutil
 import socket
@@ -13,6 +14,9 @@ import unittest
 
 import gamedetect
 
+from unittest import mock
+
+import nodeagent
 from .helpers import KEY, AgentCase, ServedCase, proc
 
 
@@ -39,7 +43,7 @@ class StreamingDetectTests(AgentCase):
             self.sup.tick()
 
     def test_activity_active_and_starting_are_streaming(self):
-        """目的: 状態の口の streaming.state が active でも starting でも、2 回の tick で busy・reason=streaming・llama-swap を止める。
+        """目的: 状態の口の streaming.state が active でも starting でも、1 回の tick で busy・reason=streaming・llama-swap を止める。
         根拠: 2026-12-19 SteamShine との約束（starting の時点で GPU を空け始める）。"""
         for state in ("active", "starting"):
             with self.subTest(state=state):
@@ -47,10 +51,7 @@ class StreamingDetectTests(AgentCase):
                 self.running()
                 _steamshine_tree(self.proc_root, headless=False)
                 self.sup.fetch_activity = lambda: activity(state)
-                self.sup.tick()
-                self.assertEqual(self.sup.busy(), (False, None))     # enter_polls=2
-                self.clock[0] += 3
-                self.sup.tick()
+                self.sup.tick()      # 状態の口の知らせは確かなので enter_polls（2 回）を待たず 1 回目で確定する（0.3.1）
                 self.assertEqual(self.sup.busy(), (True, "streaming"))
                 self.assertEqual(self.sup.server_state, "stopped")
                 self.assertTrue(self.killed)
@@ -320,3 +321,119 @@ class StreamingAbortTests(ServedCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FastPollTests(AgentCase):
+    """0.3.1: 状態の口は 1 秒おき・starting で即時に外し始める・重い処理は 2 秒のまま・再開までの残りを出す。
+    根拠: 2026-12-19 実機の記録（active から 2.5〜3 秒後にやっと streaming・starting に反応しない・切断後 11 秒以上 streaming のまま）。"""
+
+    def _setup(self, state="idle"):
+        self.cfg["poll_interval"] = 2.0     # 試験の既定（0.1）でなく本番の周期
+        self.running()
+        _steamshine_tree(self.proc_root, headless=False)
+        self.state = [state]
+        self.reads = []
+        self.sup.fetch_activity = lambda: (self.reads.append(self.clock[0]), activity(self.state[0]))[1]
+        self.scans = []
+        orig = nodeagent.gamedetect.scan_processes
+        def scan(root):
+            self.scans.append(self.clock[0])
+            return orig(root)
+        p = mock.patch.object(nodeagent.gamedetect, "scan_processes", scan)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_default_activity_poll_is_one_second(self):
+        """目的: 既定の activity_poll_s が 1.0、状態の口が読める間の次の待ちが 1 秒、読めないと poll_interval。根拠: 実機の記録（2 秒おきで見逃す）。"""
+        self.assertEqual(nodeagent.DEFAULTS["steamshine"]["activity_poll_s"], 1.0)
+        self._setup()
+        self.sup.tick()
+        self.assertEqual(self.sup.next_wait(), 1.0)
+        self.sup.fetch_activity = lambda: None
+        self.clock[0] += 3
+        self.sup.tick()
+        self.assertEqual(self.sup.next_wait(), 2.0)
+
+    def test_reads_every_second_but_heavy_work_every_poll_interval(self):
+        """目的: 状態の口は 1 秒おきに読み、/proc の走査などの重い処理は poll_interval（2 秒）のまま。根拠: CPU の負荷を増やさない決まり。"""
+        self._setup()
+        for _ in range(7):
+            self.sup.tick()
+            self.clock[0] += 1.0
+        self.assertEqual(len(self.reads), 7)
+        self.assertLessEqual(len(self.scans), 4)
+        self.assertGreaterEqual(len(self.scans), 3)
+
+    def test_starting_detected_in_light_tick_frees_gpu_at_once(self):
+        """目的: 重い回の合間（1 秒後）に starting になったら、次の 1 秒の回の中ですぐ推論を外す（2 秒待たない）。根拠: 実機の記録（starting に反応していない）。"""
+        self._setup()
+        self.sup.tick()
+        self.assertEqual(self.sup.busy(), (False, None))
+        self.state[0] = "starting"
+        self.clock[0] += 1.0
+        scans = len(self.scans)
+        self.sup.tick()
+        self.assertEqual(self.sup.busy(), (True, "streaming"))
+        self.assertTrue(self.killed)
+        self.assertEqual(self.sup.server_state, "stopped")
+        self.assertEqual(len(self.scans), scans + 1)     # 配信の開始のときだけ重い回へ進む
+
+    def test_resume_in_s_counts_down_after_stream_ends(self):
+        """目的: 配信が終わったら /status の resume_in_s が再開までの残り秒を出し、続いている間は None。resume_delay_s も出す。根拠: 2026-12-19 依頼（再開まであと何秒）。"""
+        self._setup("active")
+        self.sup.tick()
+        self.assertIsNone(self.sup.status()["resume_in_s"])
+        self.assertEqual(self.sup.status()["resume_delay_s"], self.cfg["resume_delay"])
+        self.state[0] = "idle"
+        self.clock[0] += 2
+        self.sup.tick()
+        st = self.sup.status()
+        self.assertTrue(st["busy"])
+        self.assertAlmostEqual(st["resume_in_s"], self.cfg["resume_delay"] - 2 + 0, delta=2.1)
+        self.clock[0] += 60
+        self.sup.tick()
+        self.assertLess(self.sup.status()["resume_in_s"], self.cfg["resume_delay"] - 55)
+
+
+class SteamNameTests(unittest.TestCase):
+    """0.3.1: game.name を、libraryfolders.vdf の全部のライブラリ（別のドライブ）の appmanifest から読み、app_id ごとに覚える。
+    根拠: 2026-12-19 実機（別のドライブの SteamLibrary のゲームで name が null だった）。"""
+
+    def setUp(self):
+        import tempfile
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        from pathlib import Path
+        self.tmp = Path(td.name)
+        self.main = self.tmp / "Steam" / "steamapps"
+        self.sd = self.tmp / "media" / "SteamLibrary"
+        (self.main).mkdir(parents=True)
+        (self.sd / "steamapps").mkdir(parents=True)
+
+    def _vdf(self):
+        (self.main / "libraryfolders.vdf").write_text(
+            '"libraryfolders"\n{\n\t"0"\n\t{\n\t\t"path"\t\t"%s"\n\t}\n\t"1"\n\t{\n\t\t"path"\t\t"%s"\n\t\t"apps"\n\t\t{\n\t\t\t"1369630"\t\t"1"\n\t\t}\n\t}\n}\n'
+            % (self.main.parent, self.sd))
+
+    def test_name_from_other_library_via_vdf_and_cached(self):
+        """目的: メインに無く別のライブラリにだけあるゲームの名前を読める。2 回目はファイルを読まない（app_id ごとのキャッシュ）。"""
+        self._vdf()
+        (self.sd / "steamapps" / "appmanifest_1369630.acf").write_text('"AppState"\n{\n\t"appid"\t\t"1369630"\n\t"name"\t\t"Far Game"\n}\n')
+        dirs = [str(self.main)]
+        self.assertEqual(gamedetect.steam_app_name("1369630", dirs), "Far Game")
+        (self.sd / "steamapps" / "appmanifest_1369630.acf").unlink()
+        self.assertEqual(gamedetect.steam_app_name("1369630", dirs), "Far Game")     # キャッシュ
+
+    def test_missing_vdf_or_manifest_is_none_and_retried_later(self):
+        """目的: vdf も manifest も無ければ None のまま（例外にしない）。None は 60 秒後に再び探す。"""
+        dirs = [str(self.main)]
+        self.assertIsNone(gamedetect.steam_app_name("42", dirs, now=1000.0))
+        (self.main / "appmanifest_42.acf").write_text('"AppState"\n{\n\t"name"\t\t"Late"\n}\n')
+        self.assertIsNone(gamedetect.steam_app_name("42", dirs, now=1010.0))        # まだ覚えている
+        self.assertEqual(gamedetect.steam_app_name("42", dirs, now=1100.0), "Late")
+
+    def test_vdf_escaped_backslash_and_garbage(self):
+        """目的: vdf の \\\\ の絵・壊れた vdf でも落ちない。"""
+        (self.main / "libraryfolders.vdf").write_text('"path" "D:\\\\Lib"\n garbage {{{ "path"')
+        dirs = gamedetect.steam_library_dirs([str(self.main)])
+        self.assertIn(os.path.join("D:\\Lib", "steamapps"), dirs)
