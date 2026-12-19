@@ -86,9 +86,9 @@ def start_agent(tmp: str, tls: str = "self-signed"):
         import nodeagent
         nodeagent.ensure_cert(state, ["127.0.0.1", "localhost"])
     env = {"HOME": home, "PATH": empty, "LANG": "C.UTF-8"}
-    log = open(os.path.join(tmp, "agent.log"), "wb")
-    p = subprocess.Popen([sys.executable, "-I", "-S", AGENT, "run", "--config", conf], env=env, stdout=log, stderr=subprocess.STDOUT,
-                         start_new_session=True, preexec_fn=_unblock_sigterm)
+    with open(os.path.join(tmp, "agent.log"), "wb") as log:     # 子へは dup されるので親の側は閉じる（ResourceWarning を出さない）
+        p = subprocess.Popen([sys.executable, "-I", "-S", AGENT, "run", "--config", conf], env=env, stdout=log, stderr=subprocess.STDOUT,
+                             start_new_session=True, preexec_fn=_unblock_sigterm)
     return p, port
 
 

@@ -13,3 +13,4 @@
 | 5 | 未確認 | Python 3.14 での動作（SteamOS が 3.14 になったとき。開発機は 3.12） | 3.14 の環境で `python3 -m unittest discover -s tests -t .` と芯の RSS（`packaging/measure_rss.py`） |
 | 6 | 未確認 | SteamShine と同時に動かしたときの競合（口・unit・配信中の扱い・更新の同時実行） | 配信中に代理が推論を断る・止めるか。SteamShine の更新と代理の更新を重ねない |
 | 7 | 未確認 | 芯の常駐メモリが実機でも約 25 MB（RssAnon 約 12.5 MB）に収まるか | 実機で `packaging/measure_rss.py` |
+| 8 | 直した（2026-12-19・fix/steamshine-activity） | 実機（Steam Deck・SteamOS 3.9.5）で誰も接続していないのに reason=streaming になり、推論が始まらず /control/power も常に 409 になった。原因: SteamShine は起動確認と再接続のために headless の gamescope を常に待機させ、serverinfo の BUSY も切断後に残ることがある | SteamShine の状態の口（`/api/steamshine/v1/host/activity`）の `streaming.state` を正本にし、読めないときだけ serverinfo へ戻る。headless gamescope の条件は外した（試験 `test_idle_with_headless_gamescope_is_not_streaming`）。診断: 状態の口が読めず serverinfo に戻っている間も従来どおり動く。実機で状態の口つきの SteamShine を入れて通しで確かめるまでは未確認 |
