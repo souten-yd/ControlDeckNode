@@ -37,6 +37,15 @@
 `reason` は `gaming`（Steam の reaper SteamLaunch）・`streaming`（SteamShine の配信）・`power`（電源の操作中）・`manual`・`loading`・`server_down`。
 ControlDeck は busy のノードへ振らず、開始前の 503（`X-Node-Busy`）は次の候補へ回し、ストリーム中の `node_busy` は再送しない。
 
+### SteamShine の状態の口（読む側）
+代理が SteamShine（同じ PC）から読む口。ControlDeck との約束ではなく、SteamShine との約束（SteamShine のブランチ `fix/audio-shutdown-hang` で作成中。実機・Release にはまだ無い）。
+- `GET https://127.0.0.1:<sunshine.conf の port + 1>/api/steamshine/v1/host/activity`（既定 47990）。loopback へ直接読めば認証は要らない。自己署名の証明書なので loopback の固定の宛先に限り検証を外す。転送ヘッダ・別の Host 名は付けない。1.5 秒で時間切れ。
+- 応答: `{"status":true,"schema_version":1,"streaming":{"state":"idle|starting|active","active":false,"sessions":0},"game":{"state":"idle|running|unknown"},"application_running":false,"power":{"safe":true,"blockers":[],"cautions":[]}}`。項目の追加では `schema_version` は 1 のまま（知らない項目は無視）。
+- 配信中: `streaming.state` が idle 以外（starting・active・知らない値は安全側で配信中）。starting の時点で GPU を空け始める。
+- 電源（`/control/power`）: `power.blockers` の `streaming`・`stream_starting` は force でも 409 `streaming`。`game_running`・`game_state_unknown`・`lifecycle_pending` は force なしで 409 `steamshine_blocked`（force で通る）。`cautions`（`application_running` は待機中の Big Picture でも立つ）は止める理由にしない。電源の判断のたびに読み直す。
+- 読めないとき（404・つながらない・`status` が true でない・知らない `schema_version`・時間切れ）は、鍵なしの `GET http://127.0.0.1:47989/serverinfo` の BUSY の判定に戻る。状態の口が読めるときは serverinfo を使わない。SteamShine が動いていなければ配信中にせず、/proc のゲーム検出だけ。
+- SteamShine の子孫の headless gamescope の有無は配信中の証拠にしない（接続が無くても待機している）。
+
 ## 3. 出来事（`/control/events`）
 1 件 = `{"ts": <ナノ秒・一意で増える>, "at": "YYYY-MM-DDTHH:MM:SS", "kind": <種類>, "version": <代理の版>, ...詳細}`。
 代理のディスク（`~/.local/share/controldeck-node/events.jsonl`。起動のたびに末尾 300 件へ詰める）に残り、ControlDeck が健康確認のたび（30 秒）に `after=<前回の最大の ts>` で拾う

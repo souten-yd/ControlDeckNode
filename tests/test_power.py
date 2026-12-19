@@ -78,8 +78,9 @@ class PowerHttpTests(ServedCase):
         """目的: 配信中（SteamShine）は force でも 409（streaming）。
         根拠: 2026-12-19 利用者の依頼（SteamShine と競合しない: 遠くで遊んでいる人の配信を切らない）。"""
         proc(self.proc_root, 100, ["/home/deck/.local/bin/steamshine"], "steamshine")
-        proc(self.proc_root, 101, ["gamescope", "--backend", "headless"], "gamescope", ppid=100)
+        self.sup.fetch_activity = lambda: {"status": True, "schema_version": 1, "streaming": {"state": "active"}}
         self.sup.tick()
+        self.sup.clock = lambda: 1003.0
         self.sup.tick()
         self.assertEqual(self.sup.busy()[1], "streaming")
         for body in ({"action": "reboot"}, {"action": "reboot", "force": True}):

@@ -74,7 +74,9 @@ DEFAULTS: dict = {
     "game": {"ignore_app_ids": [], "extra_game_patterns": [], "steam_library_dirs": ["~/.local/share/Steam/steamapps"],
              "fdinfo": {"enabled": False, "min_vram_mb": 1024, "exclude_comm": []}},
     # SteamShine（同じ PC の配信のホスト）: 配信中はゲーム中と同じに扱う。serverinfo は SteamShine が動いているときだけ 10 秒に 1 回
-    "steamshine": {"enabled": True, "serverinfo_url_port": 47989, "conf": "~/.config/steamshine/sunshine.conf"},
+    # 状態の口（https://127.0.0.1:<conf の port+1>/api/steamshine/v1/host/activity）が読めればそれが正本。読めないときだけ serverinfo。
+    "steamshine": {"enabled": True, "serverinfo_url_port": 47989, "conf": "~/.config/steamshine/sunshine.conf",
+                   "activity_timeout_s": 1.5, "activity_poll_s": 2.0},
     # 子の見張り: 応答なしが続いた・メモリが枯れた・落ちたら子だけ起こし直す。window の中で max_restarts を超えたら window だけあきらめる
     "child": {"health_fail_limit": 5, "min_mem_available_mb": 768, "max_restarts": 3, "restart_window_s": 600, "scope": True,
               "memory_max": ""},
@@ -120,9 +122,9 @@ def is_loopback(host: str) -> bool:
     return host in ("127.0.0.1", "::1", "localhost")
 
 
-def steamshine_ports(conf_path: str) -> set[int]:
-    """SteamShine の口（設定 port = N があればそれを基準に）。読めなければ既定の基準。"""
-    base = STEAMSHINE_BASE
+def steamshine_base_port(conf_path: str, default: int = STEAMSHINE_BASE) -> int:
+    """sunshine.conf の port（基準の口）。読めなければ default。"""
+    base = default
     try:
         with open(os.path.expanduser(conf_path), encoding="utf-8", errors="replace") as f:
             for line in f:
@@ -131,6 +133,12 @@ def steamshine_ports(conf_path: str) -> set[int]:
                     base = int(v.strip())
     except OSError:
         pass
+    return base
+
+
+def steamshine_ports(conf_path: str) -> set[int]:
+    """SteamShine の口（設定 port = N があればそれを基準に）。読めなければ既定の基準。"""
+    base = steamshine_base_port(conf_path)
     return {base + o for o in STEAMSHINE_OFFSETS} | {5353}
 
 
@@ -354,6 +362,7 @@ class Supervisor:
         self._popen = popen
         self.http_get = http_get or self._http_get
         self.fetch_serverinfo = self._fetch_serverinfo
+        self.fetch_activity = self._fetch_activity
         self.inflight = Inflight()
         self.state_dir = os.path.expanduser(cfg["state_dir"])
         self.proc = None
@@ -379,6 +388,7 @@ class Supervisor:
         self.restart_swap = False
         self._ticks = 0
         self._serverinfo = (0.0, False)
+        self._activity: tuple[float, dict | None] = (-1e9, None)   # 状態の口の最後の読み（時刻・応答。読めなければ None）
         self.boot_mono = time.monotonic()
         self.loop_beat = time.monotonic()
         self.tick_beat = time.monotonic()
@@ -530,21 +540,41 @@ class Supervisor:
         code, body = http_get_raw(int(self.cfg["steamshine"]["serverinfo_url_port"]), "/serverinfo", 1.0)
         return code == 200 and gamedetect.serverinfo_busy(body)
 
-    def _streaming(self, procs, now: float):
+    def _fetch_activity(self) -> dict | None:
         ss = self.cfg["steamshine"]
-        if not ss.get("enabled"):
-            return None
-        found = gamedetect.detect_streaming(procs)
-        if found or not gamedetect.steamshine_running(procs):
-            return found
-        at, busy = self._serverinfo
-        if now - at >= 10:
+        base = steamshine_base_port(ss["conf"], int(ss["serverinfo_url_port"]))
+        return gamedetect.fetch_activity(base + 1, float(ss.get("activity_timeout_s", 1.5)))
+
+    def read_activity(self, now: float, fresh: bool = False) -> dict | None:
+        """状態の口を読む（間隔 activity_poll_s。読めなかった後は 10 秒あける。fresh=True は必ず読む）。読めなければ None。"""
+        at, act = self._activity
+        wait = float(self.cfg["steamshine"].get("activity_poll_s", 2.0)) if act is not None else 10.0
+        if fresh or now - at >= wait:
             try:
-                busy = bool(self.fetch_serverinfo())
-            except OSError:
-                busy = False
-            self._serverinfo = (now, busy)
-        return gamedetect.Game("steamshine", "steamshine", (), "配信中（SteamShine のアプリ）") if busy else None
+                act = self.fetch_activity()
+            except Exception:   # noqa: BLE001 - 読めない = 今までの serverinfo へ戻る
+                act = None
+            self._activity = (now, act)
+        return act
+
+    def _streaming(self, procs, now: float):
+        """配信中なら Game。SteamShine が動いていなければ None。状態の口が読めればそれだけで決め（serverinfo は使わない）、読めないときだけ serverinfo の BUSY。
+        headless gamescope の有無では決めない（SteamShine が接続なしでも待機させる・2026-12-19 の実機の不具合）。"""
+        ss = self.cfg["steamshine"]
+        if not ss.get("enabled") or not gamedetect.steamshine_running(procs):
+            return None
+        act = self.read_activity(now)
+        if act is not None:
+            busy = gamedetect.activity_streaming(act)
+        else:
+            at, busy = self._serverinfo
+            if now - at >= 10:
+                try:
+                    busy = bool(self.fetch_serverinfo())
+                except OSError:
+                    busy = False
+                self._serverinfo = (now, busy)
+        return gamedetect.Game("steamshine", "steamshine", (), "配信中（SteamShine）") if busy else None
 
     # ---- 見張り
     def tick(self) -> None:
@@ -1186,6 +1216,13 @@ class AgentServer:
         if action not in ("suspend", "poweroff", "reboot"):
             return self._refuse(c, "power", "action は suspend・poweroff・reboot のどれかです", 400, "bad_action")
         reason = sup.busy()[1]
+        blockers: list[str] = []
+        if self.cfg["steamshine"].get("enabled"):
+            blockers = gamedetect.activity_blockers(sup.read_activity(sup.clock(), fresh=True))   # 状態の口が読めるときだけ（読めなければ空）
+        if gamedetect.ACTIVITY_HARD_BLOCKERS & set(blockers):
+            return self._refuse(c, "power", "配信中（SteamShine）なので電源を操作しません。配信を終えてから", 409, "streaming")
+        if reason != "streaming" and blockers and not force:
+            return self._refuse(c, "power", f"SteamShine が電源の操作を止めています（{', '.join(blockers)}。force で強行）", 409, "steamshine_blocked")
         if reason == "streaming":       # 配信中は force でも断る（遠くで遊んでいる人の画面を切らない・SteamShine の止め方の予算は 135 秒）
             return self._refuse(c, "power", "配信中（SteamShine）なので電源を操作しません。配信を終えてから", 409, "streaming")
         if reason == "gaming" and not force:

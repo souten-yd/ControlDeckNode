@@ -181,10 +181,19 @@ def detect_game(cfg: dict, proc_root: str | os.PathLike = "/proc", procs: list[P
 
 
 # ---------------------------------------------------------------- 配信中（SteamShine）の判断
-# SteamShine（souten-yd/SteamShine。Sunshine をもとにした SteamOS 向けの配信のホスト）が配信の仮想ディスプレイとして起こす
-# headless の gamescope（steamshine の子孫）がいれば「配信中」。Game Mode の gamescope（steamshine の子孫でない）は数えない。
-# 補い: SteamShine が動いているときだけ、鍵なしの GET http://127.0.0.1:47989/serverinfo の root.state が SUNSHINE_SERVER_BUSY
-# （SteamShine から起こしたアプリが動いている）なら配信中（nodeagent が 10 秒に 1 回だけ読む）。
+# 2026-12-19 の実機（Steam Deck・SteamOS 3.9.5）の不具合: SteamShine は起動時の確認と再接続のために `gamescope --backend headless` を
+# 子として常に待機させる。接続が無くても残るので、その有無は配信中の証拠にならない（誰も接続していないのに常に reason=streaming になった）。
+# serverinfo の BUSY も「起動したアプリが残っている」の意味で、切断後も続くことがある。
+# 判断の材料（SteamShine が動いているときだけ）:
+#  1. 状態の口 GET https://127.0.0.1:<port+1>/api/steamshine/v1/host/activity（loopback は認証なし・自己署名の証明書）。読めれば正本。
+#  2. 読めない（404・つながらない・知らない schema_version・時間切れ）ときだけ、鍵なしの GET http://127.0.0.1:47989/serverinfo の BUSY に戻る。
+#  3. SteamShine が動いていなければ配信中にしない（/proc のゲーム検出だけ）。
+ACTIVITY_PATH = "/api/steamshine/v1/host/activity"
+ACTIVITY_SCHEMA = 1
+# 断る理由のうち force でも断る物（遠くで遊んでいる人の画面を切らない）
+ACTIVITY_HARD_BLOCKERS = frozenset({"streaming", "stream_starting"})
+
+
 def _is_steamshine(p: Proc) -> bool:
     return p.comm == "steamshine" or (bool(p.argv) and os.path.basename(p.argv[0]) == "steamshine")
 
@@ -193,21 +202,59 @@ def steamshine_running(procs: list[Proc]) -> bool:
     return any(_is_steamshine(p) and p.state != "Z" for p in procs)
 
 
-def detect_streaming(procs: list[Proc]) -> Game | None:
-    """SteamShine の配信用の headless gamescope（steamshine の子孫）がいれば Game（source=steamshine）。"""
-    by_pid = {p.pid: p for p in procs}
-    for p in procs:
-        if p.state == "Z" or not p.comm.startswith("gamescope") or "headless" not in p.argv:
-            continue
-        cur, seen = p.ppid, 0
-        while cur > 1 and seen < 32:          # 親をたどる（steamshine の子孫か）
-            parent = by_pid.get(cur)
-            if parent is None:
-                break
-            if _is_steamshine(parent):
-                return Game("steamshine", "steamshine", (p.pid,), "配信中（SteamShine）")
-            cur, seen = parent.ppid, seen + 1
-    return None
+def parse_activity(code: int, body: bytes) -> dict | None:
+    """状態の口の応答を検めて dict（status=true・schema_version=1・streaming.state が文字列）を返す。それ以外は None。"""
+    if code != 200:
+        return None
+    try:
+        import json   # 状態の口を読むときだけ
+        data = json.loads(body)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict) or data.get("status") is not True or data.get("schema_version") != ACTIVITY_SCHEMA:
+        return None
+    st = data.get("streaming")
+    if not isinstance(st, dict) or not isinstance(st.get("state"), str):
+        return None
+    return data
+
+
+def fetch_activity(port: int, timeout: float = 1.5) -> dict | None:
+    """SteamShine の状態の口を 127.0.0.1:<port> の https で読む。読めなければ None（呼ぶ側が serverinfo へ戻る）。
+    自己署名の証明書なので検証を外す（loopback の固定の宛先に限る。転送ヘッダ・別の Host 名は付けない）。ssl・http.client は読むときだけ import する。"""
+    conn = None
+    try:
+        import http.client
+        import ssl
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=timeout, context=ctx)
+        conn.request("GET", ACTIVITY_PATH, headers={"Accept": "application/json"})
+        resp = conn.getresponse()
+        return parse_activity(resp.status, resp.read(64 * 1024))
+    except Exception:   # noqa: BLE001 - 接続できない・TLS の失敗・時間切れ・壊れた応答はすべて「読めない」
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:   # noqa: BLE001
+                pass
+
+
+def activity_streaming(act: dict) -> bool:
+    """streaming.state が idle 以外なら配信中。starting の時点で GPU を空け始める。知らない値も配信中（安全側。SteamShine との約束 2026-12-19）。"""
+    return act.get("streaming", {}).get("state") != "idle"
+
+
+def activity_blockers(act: dict | None) -> list[str]:
+    """power.blockers（文字列だけ）。読めない・形が違うときは空。cautions（application_running など）は止める理由にしない。"""
+    if not isinstance(act, dict):
+        return []
+    power = act.get("power")
+    bl = power.get("blockers") if isinstance(power, dict) else None
+    return [b for b in bl if isinstance(b, str)] if isinstance(bl, list) else []
 
 
 def serverinfo_busy(body: bytes) -> bool:
