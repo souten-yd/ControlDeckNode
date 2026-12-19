@@ -379,6 +379,8 @@ def _cert(sd: str, runner=None) -> dict | None:
 
 def warnings_of(cfg: dict) -> list[str]:
     w = []
+    if cfg["upstream"].get("mode") == "controldeck":     # 推論の部品は ControlDeck のもの。llama-swap の警告は出さない
+        return [p for p in nodeagent.validate_config(cfg) if "SteamShine" in p]
     args = list(cfg["llama"].get("extra_args") or [])
     for m in cfg["models"].values():
         args += list(m.get("extra_args") or [])
@@ -424,6 +426,7 @@ def op_diag(req: dict, runner=None) -> dict:
         "lkg": read_text(os.path.join(sd, "lkg")) or None, "bad_versions": bad_versions(sd),
         "restarts": {**_starts(sd), "child": req.get("child_restarts") or [], "child_paused_until": req.get("child_paused_until") or 0},
         "child": st.get("server"),
+        "upstream": {**(st.get("upstream") or {}), "profile": (st.get("node") or {}).get("profile")},
         "gpu": {**(st.get("gpu") or {}), "temp_c": _gpu_temp()},
         "disk": [d for d in (_disk("~"), _disk(cfg["models_dir"]), _disk(sd)) if d],
         "memory": {"available_mb": mem.get("MemAvailable"), "total_mb": mem.get("MemTotal"), "unit": _cgroup_memory(),
@@ -438,8 +441,10 @@ def op_diag(req: dict, runner=None) -> dict:
         "stream_source": req.get("stream_source"),
         "allowed_peers": req.get("allowed_peers") or [], "peer_rejects": req.get("peer_rejects") or 0,
         "listen_hosts": req.get("listen_hosts") or [],
-        "warnings": warnings_of(cfg) + [f"待ち受けの住所 {h} をまだ bind できません（{why}）。10 秒ごとに再試行します"
-                                        for h, why in (req.get("listen_pending") or {}).items()],
+        "warnings": warnings_of(cfg) + (["upstream.mode=controldeck ですが ControlDeck のゲートウェイの /v1/status が読めません（ControlDeck が止まっている・url が違う）"]
+                                         if cfg["upstream"].get("mode") == "controldeck" and (st.get("upstream") or {}).get("healthy") is False else [])
+                     + [f"待ち受けの住所 {h} をまだ bind できません（{why}）。10 秒ごとに再試行します"
+                        for h, why in (req.get("listen_pending") or {}).items()],
         "ops": nodeagent.ops_enabled(cfg),
     }
     return out(200, body)
