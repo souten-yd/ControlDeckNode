@@ -66,12 +66,18 @@ suggest_kind() {
 die() { echo "エラー: $*" >&2; exit 1; }
 
 detect_gpu() {
-  local d v id found=0
-  for d in /sys/class/drm/card[0-9]*/device; do
+  local d v id note found=0
+  for d in "${CONTROLDECK_NODE_DRM:-/sys/class/drm}"/card[0-9]*/device; do
     [ -r "$d/vendor" ] || continue
     v="$(cat "$d/vendor")"; id="$(cat "$d/device" 2>/dev/null || echo ?)"
     case "$v" in
-      0x1002) echo "GPU: AMD（device $id）$([ "$id" = "0x7550" ] && echo ' = RX 9070 XT 相当（RDNA4・gfx1201）。要 カーネル 6.16+/Mesa 25.2+$([ "${PROFILE:-}" = steamos ] && echo ' = SteamOS 3.8 以降')')"; found=1 ;;
+      0x1002)
+        note=""
+        if [ "$id" = "0x7550" ]; then
+          note=" = RX 9070 XT 相当（RDNA4・gfx1201）。要 カーネル 6.16+/Mesa 25.2+"
+          [ "${PROFILE:-}" = steamos ] && note="$note = SteamOS 3.8 以降"
+        fi
+        echo "GPU: AMD（device $id）$note"; found=1 ;;
       0x10de) echo "GPU: NVIDIA（device $id）→ kind は linux-cuda"; found=1 ;;
       0x8086) echo "GPU: Intel（device $id）"; found=1 ;;
     esac

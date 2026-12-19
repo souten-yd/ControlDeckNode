@@ -439,6 +439,7 @@ def op_diag(req: dict, runner=None) -> dict:
         "uptime_s": req.get("uptime_s"), "threads": req.get("threads"), "ops_running": req.get("ops_running"),
         "lkg_marked_this_run": req.get("lkg_marked"),
         "stream_source": req.get("stream_source"),
+        "last_yield": req.get("last_yield"),
         "allowed_peers": req.get("allowed_peers") or [], "peer_rejects": req.get("peer_rejects") or 0,
         "listen_hosts": req.get("listen_hosts") or [],
         "warnings": warnings_of(cfg) + (["upstream.mode=controldeck ですが ControlDeck のゲートウェイの /v1/status が読めません（ControlDeck が止まっている・url が違う）"]

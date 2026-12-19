@@ -65,7 +65,7 @@ def make_cfg(tmp: Path, **over) -> dict:
             (bins / n).write_text("#!/bin/sh\n")
             (bins / n).chmod(0o755)
     base = {"swap": {"binary": str(bins / "llama-swap")}, "llama": {"binary": str(bins / "llama-server")},
-            "listen_host": "127.0.0.1", "listen_port": 0, "tls": "off", "state_dir": str(tmp / "state"), "models_dir": str(models),
+            "listen_host": "127.0.0.1", "listen_port": 0, "tls": "off", "state_dir": str(tmp / "state"), "ctl_sock": str(tmp / "ctl.sock"), "models_dir": str(models),
             "api_key_sha256": hashlib.sha256(KEY.encode()).hexdigest(), "resume_delay": 120, "enter_polls": 2, "poll_interval": 0.1,
             "steamshine": {"conf": str(tmp / "no-such-sunshine.conf")}}
     return nodeagent.deep_merge(copy.deepcopy(nodeagent.DEFAULTS), nodeagent.deep_merge(base, over))

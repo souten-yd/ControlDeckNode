@@ -89,15 +89,13 @@ class SupervisorFlowTests(AgentCase):
     cfg_over = {"swap": {"ttl": 600}}
 
     def test_gaming_flow_stop_wait_and_resume(self):
-        """目的: ゲーム検出（2 回続けて）→ busy → llama-swap を止める → 終了後 resume_delay 待つ → 起こし直し → 読み込み済みで busy 解除。
+        """目的: ゲーム検出（reaper の印は 1 回で）→ busy → llama-swap を止める → 終了後 resume_delay 待つ → 起こし直し → 読み込み済みで busy 解除。
         根拠: 利用者 2026-12-03「ゲーム中を判断して利用をやめたり、中断してほしい」。"""
         self.running()
         self.assertEqual(self.sup.busy(), (False, None))
         reaper(self.proc_root, 20, "1245620")
         self.sup.tick()
-        self.assertEqual(self.sup.busy(), (False, None))          # enter_polls=2: 1 回では判断しない（誤判定の防止）
-        self.sup.tick()
-        self.assertEqual(self.sup.busy(), (True, "gaming"))
+        self.assertEqual(self.sup.busy(), (True, "gaming"))       # 0.4.0: reaper SteamLaunch の印は確かなので 1 回でも外す（弱い印は enter_polls。test_yield）
         self.assertTrue(self.killed)
         self.assertEqual(self.sup.server_state, "stopped")
         st = self.sup.status()
