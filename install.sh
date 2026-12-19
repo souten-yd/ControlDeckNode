@@ -319,7 +319,7 @@ cmd_install() {  # $HERE の中身を入れる。引数: --host --port --tls --t
     esac
   done
   command -v python3 >/dev/null || die "python3 がありません"
-  if [ ! -f "$CONF" ]; then check_port "$port" "待ち受け"; check_port 8081 "llama-swap"; fi
+  if [ ! -f "$CONF" ]; then check_port "$port" "待ち受け"; check_port 8792 "llama-swap"; fi
   deploy_release "${SRC_DIR:-$HERE}"
   mkdir -p "$CONF_DIR" "$STATE"
   chmod 700 "$STATE" "$CONF_DIR"

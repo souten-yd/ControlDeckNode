@@ -65,7 +65,7 @@ CONTROLDECK_ALLOW_FETCH=1 ./install.sh fetch <llama.cpp の zip の URL> <llama-
 - **取得とモデルの転送は利用者の許可を得てから**。推論 PC から LAN で写す（`rsync -avP`）・外から取る（Hugging Face の公開モデルだけ）手順は `plan` に出る。
 - 起動は `systemd --user`（`WantedBy=default.target`）。Game Mode（gamescope-session の自動ログイン）でログインすると user の systemd が立ち、そこで動く（SteamShine と同じ）。
   **lingering は既定で有効にしない**（有効にすると SteamShine など同じ利用者の unit もログイン前に起きてしまう。SteamShine は linger を使わない決まり）。ログイン前から動かしたいときだけ `--linger`（steamshine.service があれば有効にしない）。
-- 入れるとき（設定がまだ無いとき）、待ち受けの口と llama-swap の口（8081）が SteamShine の口と重なる・ほかの物が使っていると止まる（`--port` で別の口）。
+- 入れるとき（設定がまだ無いとき）、待ち受けの口と llama-swap の口（8792）が SteamShine の口と重なる・ほかの物が使っていると止まる（`--port` で別の口）。
 - 設定は `~/.config/controldeck-node/config.json`（0600）。主な項目: `listen_host/listen_port`・`tls`（`self-signed` か `off`。`off` は loopback か `trusted_tunnel: true`＝WireGuard/Tailscale の中のときだけ許す）・`resume_delay`（既定 120 秒）・
   `swap.hold_seconds`（既定 300 秒）・`swap.preload`・`swap.extra_yaml`（matrix で複数同時に載せる）・`models_dir`・`models`・`llama`・`game`（`ignore_app_ids`・`extra_game_patterns`・`fdinfo`）。
 - ControlDeck へ登録する値: URL（`https://<IP>:8791`）・鍵・証明書の sha256（固定）・`kind`（steamos-vulkan / steamos-rocm / linux-cuda）・`trust: home_lan`。
@@ -101,7 +101,7 @@ CONTROLDECK_ALLOW_FETCH=1 ./install.sh fetch <llama.cpp の zip の URL> <llama-
 SteamShine（souten-yd/SteamShine。Sunshine をもとにした SteamOS 向けの配信のホスト）と同じ PC に入れても重ならないようにした。
 | 項目 | SteamShine | この代理 |
 |---|---|---|
-| 口 | 基準 47989 から -5・0・+1・+2・+9・+10・+11・+21（47984・47989〜47991・47998〜48000・48010）と mDNS 5353。`sunshine.conf` の `port` で動く | 8791（待ち受け）・8081（llama-swap・127.0.0.1）・llama-server は 5800 から（127.0.0.1）。設定の検査と install.sh が SteamShine の口（conf の port を読む）と使用中の口を断る |
+| 口 | 基準 47989 から -5・0・+1・+2・+9・+10・+11・+21（47984・47989〜47991・47998〜48000・48010）と mDNS 5353。`sunshine.conf` の `port` で動く | 8791（待ち受け）・8792（llama-swap・127.0.0.1。2026-12-19 の実機で 8081 は別の物が使用中だったので避けた）・llama-server は 5800 から（127.0.0.1）。設定の検査と install.sh が SteamShine の口（conf の port を読む）と使用中の口を断る |
 | unit | `steamshine.service`・`steamshine-web-update.service`（一時）・`gamescope-session.service` の drop-in | `controldeck-node.service`・`controldeck-node-recover.service`・`controldeck-node-update-*`／`-rollback-*`（一時）・`controldeck-node-swap-*`（scope） |
 | パス | `~/.config/steamshine`・`~/.local/share/steamshine`・`~/.local/state/steamshine`・`~/.local/bin/steamshine`・`$XDG_RUNTIME_DIR/steamshine` | `~/controldeck-node`・`~/.config/controldeck-node`・`~/.local/share/controldeck-node` |
 | 配信中 | — | **ゲーム中と同じに扱う**（新しい推論を断り・走っている推論を止め・モデルを外す。reason=streaming）。見分け: ①SteamShine の子孫の `gamescope --backend headless`（配信の仮想ディスプレイ。/proc の走査は既存のゲーム検出と同じ 2 秒ごと）②SteamShine が動いているときだけ 10 秒に 1 回、鍵なしの `GET http://127.0.0.1:47989/serverinfo` の `<state>SUNSHINE_SERVER_BUSY</state>`（SteamShine から起こしたアプリが動いている）。Game Mode の gamescope（SteamShine の子孫でない）は配信中にしない |

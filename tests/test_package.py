@@ -86,7 +86,7 @@ class PkgBase(unittest.TestCase):
         return r
 
     def preset_config(self, **over):
-        """設定があれば install は口（8081 など）を調べない。鍵はまだ無いので install が作る。"""
+        """設定があれば install は口（8792 など）を調べない。鍵はまだ無いので install が作る。"""
         conf = self.home / ".config/controldeck-node/config.json"
         conf.parent.mkdir(parents=True, exist_ok=True)
         conf.write_text(json.dumps({"listen_host": "0.0.0.0", "listen_port": 8899, "tls": "self-signed", "trusted_tunnel": False, **over}))

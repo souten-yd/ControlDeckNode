@@ -81,7 +81,7 @@ DEFAULTS: dict = {
     # 遠隔の操作（ペア済みの鍵だけ）。決まった操作だけを受ける。開発用の署名なしの更新は、ここを true にした機械だけ
     "remote_ops": {"power": True, "update": True, "logs": True, "models": True, "allow_dev_unsigned": False, "max_package_mb": 16},
     # llama-swap（MIT）を llama-server の前に置き、モデル名で読み込み・入れ替えをさせる。自前では入れ替えを書かない。
-    "swap": {"binary": "~/controldeck-node/bin/llama-swap", "port": 8081,
+    "swap": {"binary": "~/controldeck-node/bin/llama-swap", "port": 8792,
              "hold_seconds": 300,                # 切り替えた直後に保つ時間。この間の別モデルの依頼は busy_switching で断る
              "switch_wait": 600,                 # 切り替え中の依頼を待たせる上限（秒）
              "preload": "",                      # 起動（復帰）後に先に読み込むモデル。済むまで busy=loading

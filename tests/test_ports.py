@@ -35,7 +35,7 @@ class ValidateConfigPortTests(unittest.TestCase):
             self.assertTrue(self.problems(listen_port=47989 + off), off)
 
     def test_default_ports_do_not_conflict(self):
-        """目的: 既定の口（8791・8081・llama-server の 5800 台）は SteamShine の口と重ならない。
+        """目的: 既定の口（8791・8792・llama-server の 5800 台）は SteamShine の口と重ならない。
         根拠: 2026-12-19 利用者の依頼（SteamShine と競合しない。既定で動く）。"""
         self.assertEqual(self.problems(listen_port=8791), [])
         reserved = nodeagent.steamshine_ports(str(self.tmp / "none"))
