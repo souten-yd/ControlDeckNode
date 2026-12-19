@@ -3,6 +3,7 @@
 根拠: 利用者 2026-12-03「steamOS を積んだ推論 PC を API 化してほしい。ゲーム中を判断して利用をやめたり、中断してほしい」「API の PC 側はモデルの切り替え機能が必要」。
 ゲーム用 PC は**使えるときだけ**ノード。ゲームが始まったら新しい依頼を断り、走っている推論を中断して GPU を空ける。
 
+> 約束（API・鍵・証明書・出来事・診断の形）の正本は [CONTRACT.md](CONTRACT.md)。開発の決まりは [AGENTS.md](AGENTS.md)。
 > 司令塔は `/health`・`/status` を読む。フルの ControlDeck のノードは同じ語・同じ入れ子の状態を `GET <base>/node`（ゲートウェイの鍵）で返す（docs/implementation-status.md 2026-12-05）。
 
 ## 構成
@@ -12,7 +13,8 @@ ControlDeck ゲートウェイ ──(鍵つき・TLS か WireGuard/Tailscale �
                                                                      ├ /v1/models : 置いてある全部（loaded の印つき）
                                                                      └ /v1/*      : 127.0.0.1 の llama-swap ─> llama-server（モデルごと）
 ```
-- 標準ライブラリだけの Python（SteamOS 標準の python3 で動く。追加の pip なし）。TLS の証明書だけ `openssl` の CLI で初回に作る（SteamOS に入っている）。
+- 標準ライブラリだけの Python（SteamOS 標準の python3 で動く。追加の pip なし）。TLS の証明書と署名の確認は `openssl` の CLI（SteamOS に入っている）。
+- **常に動くのは芯だけ**（`nodeagent.py`: 受付・鍵・健康確認・ゲーム／配信中の判断・子の見張り・watchdog）。電源・更新・戻し・ログ・診断・モデルの管理は、要求のたびに `agentops.py` を別のプロセスで起こして終われば閉じる（必要時起動）。起動の見張りとループの戻しは `guard.sh`（版のフォルダの外）。
 - **モデルの切り替えは llama-swap（MIT・Go の単一バイナリ）に任せ、自前で書かない**。代理は鍵・TLS・ゲーム中の判断・busy・保つ時間だけを持つ。
 - 入れる先は全部 `$HOME` の下（`~/controldeck-node`・`~/.config/controldeck-node`・`~/.local/share/controldeck-node`）。OS の領域（/usr）は触らない。
 
@@ -38,7 +40,7 @@ ControlDeck ゲートウェイ ──(鍵つき・TLS か WireGuard/Tailscale �
 
 ## 入れ方（ゲーム用 PC で。root では動かさない）
 配るのは**署名つきのパッケージ**（GitHub の別の Release `node-agent-v<版>`。ControlDeck 本体の「最新の Release」には出ない）。
-中身は実行に要るものだけ（`nodeagent.py`・`gamedetect.py`・`install.sh`・`README.md`・`VERSION`）。試験・packaging は入っていない。
+中身は実行に要るものだけ（`nodeagent.py`・`gamedetect.py`・`agentops.py`・`guard.sh`・`install.sh`・`README.md`・`CONTRACT.md`・`VERSION`）。試験・packaging は入っていない。
 
 ### 1 行で取って・確かめて・入れる
 ```
@@ -61,10 +63,84 @@ CONTROLDECK_ALLOW_FETCH=1 ./install.sh fetch <llama.cpp の zip の URL> <llama-
 ```
 - 展開済みのフォルダ（リポジトリの `node-agent/`）から署名なしで入れる開発用: `./install.sh install ...`。公開鍵が空の install.sh で署名なしを試すだけなら `CONTROLDECK_NODE_ALLOW_UNSIGNED=1`（SHA256SUMS の照合だけ・警告つき）。
 - **取得とモデルの転送は利用者の許可を得てから**。推論 PC から LAN で写す（`rsync -avP`）・外から取る（Hugging Face の公開モデルだけ）手順は `plan` に出る。
-- 起動は `systemd --user`（`WantedBy=default.target`）。`loginctl enable-linger` で Game Mode（gamescope-session の自動ログイン）でも起動時から動く。失敗したら Game Mode のログイン後に起動する。
+- 起動は `systemd --user`（`WantedBy=default.target`）。Game Mode（gamescope-session の自動ログイン）でログインすると user の systemd が立ち、そこで動く（SteamShine と同じ）。
+  **lingering は既定で有効にしない**（有効にすると SteamShine など同じ利用者の unit もログイン前に起きてしまう。SteamShine は linger を使わない決まり）。ログイン前から動かしたいときだけ `--linger`（steamshine.service があれば有効にしない）。
+- 入れるとき（設定がまだ無いとき）、待ち受けの口と llama-swap の口（8081）が SteamShine の口と重なる・ほかの物が使っていると止まる（`--port` で別の口）。
 - 設定は `~/.config/controldeck-node/config.json`（0600）。主な項目: `listen_host/listen_port`・`tls`（`self-signed` か `off`。`off` は loopback か `trusted_tunnel: true`＝WireGuard/Tailscale の中のときだけ許す）・`resume_delay`（既定 120 秒）・
   `swap.hold_seconds`（既定 300 秒）・`swap.preload`・`swap.extra_yaml`（matrix で複数同時に載せる）・`models_dir`・`models`・`llama`・`game`（`ignore_app_ids`・`extra_game_patterns`・`fdinfo`）。
 - ControlDeck へ登録する値: URL（`https://<IP>:8791`）・鍵・証明書の sha256（固定）・`kind`（steamos-vulkan / steamos-rocm / linux-cuda）・`trust: home_lan`。
+
+## 常駐の作り（芯と必要時起動・メモリ）
+- 芯は 1 本の selectors の輪（受付・TLS・中継・操作の処理の待ち）と見張りの 1 本だけ（接続ごとのスレッドは作らない）。http.server・http.client・dataclasses・pathlib・argparse を読まない（ssl・hashlib は要るときだけ）。起動の後に `gc.freeze()`（閾値は既定のまま＝ため込まない）。
+- 実測（2026-12-19・開発機の Ubuntu の python3.12・TLS あり・子なし）: 芯の常駐 **VmRSS 約 25 MB = RssAnon（代理だけが持つ分）約 12.5 MB ＋ RssFile（libpython・libssl・libcrypto の共有の頁）約 12.5 MB**。スレッド 2 本。
+  /status を読んだ後 +0.8 MB、/diag の後も芯は増えない（診断の処理は別のプロセスで約 15 MB・終われば 0）。前の版（http.server・接続ごとのスレッド）は 26.7 MB。
+  SteamOS の python3 では未測定。測り方: `python3 packaging/measure_rss.py [秒]`（起こして待ち、VmRSS・RssAnon・RssFile・Threads と /diag の前後を表示）。
+- 推論の部品: llama-swap の `ttl`（既定 600 秒）で使われないモデルを外して VRAM と RAM を返す（`swap.ttl`）。モデルは mmap で読む（`--no-mmap`・`--mlock` は既定で使わない。指定すると /diag の warnings に出る）。
+  ゲーム・配信が始まったら llama-server と llama-swap を全部止める。空きメモリが `child.min_mem_available_mb`（既定 768 MB）を切ったら読み込み済みのモデルを外す（出来事 `memory_low`）。
+- systemd の上限: 代理の unit に `MemoryHigh=64M`・`MemoryMax=128M`（芯＋操作の処理 2 本まで）。超えたら systemd が止めて起こし直し、guard.sh が異常として数える。
+  **推論の子には上限を付けない**: 子は自分の scope（`systemd-run --user --scope`・`controldeck-node-swap-*`）に置き、代理の上限が効かないようにした。モデルの大きさで必要な量が変わり、上限で推論の途中に殺すより、ゲームで止める・ttl で外す方が使い心地を損なわないため（`child.memory_max` で付けられる）。
+  user の unit で memory の上限が効くかは user@.service の Delegate しだい（実機で `systemctl --user show controldeck-node -p MemoryMax` と `/diag` の memory.unit で確かめる）。
+
+## 遠隔の操作（ペア済みのメインサーバーから。CONTRACT.md 4 節）
+- メインサーバーの画面（Settings →「推論の機械」）か `./deck.sh node <名前> …`（`status|diag|wake|suspend|poweroff|reboot [--force]|logs|deploy [--version X] [--dev]|rollback|models …`・`--json`）。
+- 決まった操作だけ（任意のシェルを動かす口は無い）。**開発でシェルが要るときは、利用者が自分で用意する SSH を使う**（代理の口には入れない）。
+- 電源: 利用者の権限の `systemctl suspend|poweroff|reboot`（sudo を使わない）。ゲーム中は `force` が要る（それでも Steam の抑止で断られることがある）。配信中（SteamShine）は force でも断る（遠くで遊んでいる人の画面を切らない。SteamShine の止め方の予算は 135 秒）。推論中は force で中断して強行。受けると推論を止めモデルを外してから実行する。
+- 更新: メインサーバーが送ったパッケージを、いま入っている版の install.sh に固定した公開鍵で確かめ、`systemd-run` の一時の unit（代理の外）で `install.sh apply` が入れ替える。90 秒のうちに新しい版が起きなければ前の版へ戻す。SteamShine の Web の更新が走っている間・ほかの更新の間（flock）は断る。
+  開発中の版: `./deck.sh node-agent package --dev`（版 `<版>-dev.<時刻>`・署名なし）→ `./deck.sh node <名前> deploy --dev`。**代理の設定 `remote_ops.allow_dev_unsigned: true` の機械だけが受ける**（既定は切）。
+- 操作は両側の監査に残る（代理は `~/.local/share/controldeck-node/audit.jsonl`）。`remote_ops` の各項目（power・update・logs・models）で機械ごとに切れる。
+
+## 自己回復（CONTRACT.md 6 節）
+- 固まった: `WatchdogSec=60`。輪と見張りの両方が回っているときだけ `WATCHDOG=1` を送るので、どちらかが固まれば systemd が止めて起こし直す。
+- 推論の子の異常（応答なしが 5 回・落ちた・読み込みの時間切れ・メモリの枯渇）: 子だけ起こし直す。10 分に 3 回を超えたら 10 分あきらめる（出来事 `child_giveup`→通知）。
+- 再起動の繰り返し: 版ごとに「異常で止まった回数」（guard.sh の `run/running` の印が残ったままの次の起動）を数え、**10 分に 3 回で、最後に正常だった版（芯が 300 秒健康に回った版。`lkg`）へ設定の控え（`lkg-config.json`）ごと戻す**。戻した版は `bad-versions` に入り、自動では入れ直さない（明示の `--allow-bad` だけ）。
+  systemd の StartLimit（10 分に 5 回）に達したら `OnFailure` の recover が同じく戻して起こし直す。lkg が無い・同じ版なら起こさず `start_limit` を知らせる。
+- 戻しの仕組みは版のフォルダの外の `~/controldeck-node/guard.sh`（bash と coreutils だけ）にあり、**壊れた版のコードを読まない**。版のフォルダは current・previous・lkg の 3 つを残す。
+- 知らせ方: 代理は出来事をディスクに残し、メインサーバーが健康確認のたびに `/control/events` で拾って掲示板と通知（node_alert）と selftest へ出す（向きはメインサーバー→代理だけ。代理はメインサーバーの宛先も鍵も持たない）。
+
+## SteamShine と一緒に使う
+SteamShine（souten-yd/SteamShine。Sunshine をもとにした SteamOS 向けの配信のホスト）と同じ PC に入れても重ならないようにした。
+| 項目 | SteamShine | この代理 |
+|---|---|---|
+| 口 | 基準 47989 から -5・0・+1・+2・+9・+10・+11・+21（47984・47989〜47991・47998〜48000・48010）と mDNS 5353。`sunshine.conf` の `port` で動く | 8791（待ち受け）・8081（llama-swap・127.0.0.1）・llama-server は 5800 から（127.0.0.1）。設定の検査と install.sh が SteamShine の口（conf の port を読む）と使用中の口を断る |
+| unit | `steamshine.service`・`steamshine-web-update.service`（一時）・`gamescope-session.service` の drop-in | `controldeck-node.service`・`controldeck-node-recover.service`・`controldeck-node-update-*`／`-rollback-*`（一時）・`controldeck-node-swap-*`（scope） |
+| パス | `~/.config/steamshine`・`~/.local/share/steamshine`・`~/.local/state/steamshine`・`~/.local/bin/steamshine`・`$XDG_RUNTIME_DIR/steamshine` | `~/controldeck-node`・`~/.config/controldeck-node`・`~/.local/share/controldeck-node` |
+| 配信中 | — | **ゲーム中と同じに扱う**（新しい推論を断り・走っている推論を止め・モデルを外す。reason=streaming）。見分け: ①SteamShine の子孫の `gamescope --backend headless`（配信の仮想ディスプレイ。/proc の走査は既存のゲーム検出と同じ 2 秒ごと）②SteamShine が動いているときだけ 10 秒に 1 回、鍵なしの `GET http://127.0.0.1:47989/serverinfo` の `<state>SUNSHINE_SERVER_BUSY</state>`（SteamShine から起こしたアプリが動いている）。Game Mode の gamescope（SteamShine の子孫でない）は配信中にしない |
+| gamescope・仮想ディスプレイ | session guard が gamescope-session の起動を保留・lease | **触らない**（読むだけ）。ゲーム・配信の検出で止めるのは自分の子（llama-swap・llama-server）だけ |
+| 更新 | `steamshine-web-update.sh`（状態 `~/.local/state/steamshine/web-update.status`・固定の unit 名） | 状態のファイルが running の間・その unit が動いている間は更新を断る。自分の更新は flock（`update.lock`） |
+| OS の更新で消える領域 | /usr・/etc に置かない（/etc は keep の設定が要る） | 同じ（全部 $HOME の下） |
+
+SteamShine に倣った所: systemd --user の unit・`Restart=on-failure`・`StartLimitIntervalSec`/`StartLimitBurst` の組み合わせ・`Environment=XDG_RUNTIME_DIR=%t`・`DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus`（Game Mode の user unit から systemctl・logind へ届くように）・止め方の予算から `TimeoutStopSec` を決める考え方（こちらは 30 秒: 中断と unload 3 秒＋llama-swap の TERM の待ち 15 秒＋KILL の後 5 秒＋余裕）・更新は `systemd-run --user` の一時の unit で本体の外から・診断（読むだけ）と記録を分ける。
+違う判断: `Type=notify`＋`WatchdogSec`（SteamShine は無し。代理は固まると推論が止まるので systemd に見張らせる）・`ExecStartPre` の guard.sh と `OnFailure`（版を戻す仕組みが要る）・`MemoryHigh/Max`（ゲームのメモリを守る）・`StartLimitIntervalSec=600`（SteamShine は 60。ループの判定を 10 分の窓に合わせた）・更新に flock を足した（SteamShine は unit 名の重複拒否だけ）・lingering は使わない点は同じ。
+
+## 電源の操作と SteamOS（調べた結果。実機は未確認）
+- logind の既定（systemd の `org.freedesktop.login1.policy`）: suspend・power-off・reboot は **allow_active=yes**（active なセッションの利用者は認証なしで可）。inhibitor を無視する `*-ignore-inhibit` は active でも auth_admin_keep。
+  出典: https://raw.githubusercontent.com/systemd/systemd/main/src/login/org.freedesktop.login1.policy
+- user の systemd のサービスはログインのセッションに属さないが、polkit はプロセスの持ち主の **display session**（`sd_uid_get_display`）に落として判定する（polkit 0.112 から）。Game Mode の自動ログインのセッションが active なら通る見込み（確度 中〜高）。
+  出典: https://raw.githubusercontent.com/polkit-org/polkit/main/src/polkit/polkitunixsession-systemd.c ・ https://www.man7.org/linux/man-pages/man3/sd_uid_get_display.3.html
+- SteamOS 固有の polkit の規則が電源の操作を変えているか、SteamOS の一般の利用者で `systemctl suspend` が通った報告は見つからなかった（未確認）。
+- **ゲーム中は通らない見込み**: tty の無い呼び出しの `--check-inhibitors` は auto→no だが、logind は block の inhibitor があれば `*-ignore-inhibit` の権限を求め、deck には管理者の認証の手段が無い。Steam が inhibitor を持つ報告は多い。だから代理はゲーム中を force なしでは断り、force でも断られたら `power_failed` を知らせる。
+  出典: https://www.freedesktop.org/software/systemd/man/latest/systemctl.html ・ https://systemd.io/INHIBITOR_LOCKS ・ https://github.com/systemd/systemd/pull/18210
+- 復帰の後: suspend の間 user.slice は凍る（https://man.archlinux.org/man/systemd-suspend.service.8.en ）。SteamOS 3.8.28 で離散 AMD GPU の復帰後の性能低下が直った報告がある。復帰後に Vulkan の device lost が出れば、子の見張り（応答なし）が llama-swap を起こし直す。
+- WoL: BIOS の WoL と NIC の `wol g` の両方が要る（ethtool は root が要り再起動で消える。NetworkManager の接続の `802-3-ethernet.wake-on-lan magic` は残る）。https://wiki.archlinux.org/title/Wol
+
+## 実機で確かめる手順（ゲーム用 PC が届いたら・上から順に）
+```
+# 0. 入れる・起動（Game Mode でログインした状態で）
+bash install.sh install-pkg <tar.gz> --host <IP>; systemctl --user status controldeck-node controldeck-node-recover
+systemctl --user show controldeck-node -p Type -p WatchdogUSec -p MemoryHigh -p MemoryMax -p NRestarts
+# 1. 電源の可否（user のサービスの中から。yes / challenge / no）
+systemd-run --user --wait --pipe busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager CanSuspend
+systemd-inhibit --list          # Steam・ゲーム中の inhibitor
+# 2. メインサーバーから（ゲームなし）: ./deck.sh node <名前> diag → suspend → wake（復帰までの秒）→ reboot → 戻ってくるまで
+# 3. ゲーム中に ./deck.sh node <名前> suspend → 409 gaming、--force → 通るか断られるか（power_failed）
+# 4. 配信（Moonlight で SteamShine につなぐ）中に status が busy/streaming、suspend --force が 409 streaming
+# 5. 更新と戻し: ./deck.sh node-agent package --dev → 機械の config に "remote_ops":{"allow_dev_unsigned":true} → ./deck.sh node <名前> deploy --dev → diag の version
+#    わざと壊れた版（nodeagent.py の先頭に raise SystemExit(1)）を deploy --dev → 90 秒で前の版へ戻り update_rolled_back が通知に出る
+# 6. ループ: 入れた版で設定を壊す（listen_port を 47990 に）→ 10 分に 3 回で lkg へ戻り loop_rollback・設定も戻る（config.json.bad-<版> が残る）
+# 7. watchdog: kill -STOP <代理の pid> → 60 秒後に systemd が止めて起こし直す（journalctl --user -u controldeck-node に Watchdog timeout）
+# 8. メモリ: python3 ~/controldeck-node/current/packaging/measure_rss.py は入っていないので、リポジトリから持っていくか /diag の memory・parts を見る
+# 9. 片付け: 設定の allow_dev_unsigned を false に戻す
+```
 
 ## パッケージを作る・Release する（開発側）
 版は `nodeagent.py` の `__version__` の 1 か所だけ（書き換えてコミットしてから）。
@@ -72,7 +148,7 @@ CONTROLDECK_ALLOW_FETCH=1 ./install.sh fetch <llama.cpp の zip の URL> <llama-
 ./deck.sh node-agent package [--version X]                 # dist/node-agent/ に tar.gz・SHA256SUMS・install.sh・manifest・署名。鍵が無ければ署名なしで作り警告（Release には使えない）
 ./deck.sh node-agent package --release [--notes F] [--dry-run]   # 署名ありだけ。gh release create node-agent-v<版> -R souten-yd/ControlDeck --latest=false（本体の最新を奪わない）
 ```
-- 作りは再現できる（並び・時刻・持ち主を固定）。署名は manifest（`{"name","version","sha256","size"}` を並べ替えた 1 行の JSON）への Ed25519（base64）。Add-on（Noesis の `sign.py`・`release_bundle.py` の署名の確認）と同じやり方で、署名のあとに `install.sh` の公開鍵で検証し、鍵の取り違えなら失敗にする。
+- 作りは再現できる（並び・時刻・持ち主を固定）。署名・確認は openssl の CLI（cryptography に頼らない）。署名は manifest（`{"name","version","sha256","size"}` を並べ替えた 1 行の JSON）への Ed25519（base64）。Add-on（Noesis の `sign.py`・`release_bundle.py` の署名の確認）と同じやり方で、署名のあとに `install.sh` の公開鍵で検証し、鍵の取り違えなら失敗にする。
 - **署名の鍵**（2026-12-03 に利用者の許可を得て作成。中身は読まない・出さない。公開鍵 `+/bIMf0ynP9A86jhaJn+wZmV4TYEdcpnri9rHwjvOQQ=`）: 置き場は他の鍵と同じ `~/.keys/node-agent-release.pem`（0600。`NODE_AGENT_SIGNING_KEY` で変えられる）。作り方: `umask 077; openssl genpkey -algorithm ed25519 -out ~/.keys/node-agent-release.pem`。
   公開鍵（秘密ではない）の base64 は `openssl pkey -in ~/.keys/node-agent-release.pem -pubout -outform DER | tail -c 32 | base64` で出せる。それを `install.sh` の `PUBLIC_KEY_B64` と、この README に書いてコミットする。ControlDeck の `trusted-catalog.json` には入れない（Add-on ではなく、本体が取り込む物ではないため）。
 
@@ -128,4 +204,5 @@ curl -sk -H "Authorization: Bearer <鍵>" https://<IP>:8791/v1/models
 ~/controldeck-node/current/install.sh uninstall --purge    # ~/controldeck-node・設定・状態を全部消す
 ```
 ## 試験
-`./deck.sh tests run` の `backend/tests/test_node_agent.py`（この機械で /proc・/sys の模擬の木と模擬の上流を使う。ゲーム用 PC には触れない）。
+`python3 -m unittest discover -s node-agent/tests -t node-agent`（標準ライブラリだけ。ControlDeck の backend に頼らない。/proc・/sys の模擬の木・模擬の上流・偽の systemctl を使い、ゲーム用 PC・本物の電源・systemd には触れない）。
+ControlDeck 側の約束の試験は `backend/tests/test_node_ops.py`（見本 `tests/contract_examples.json` と同じ中身の写しを使う）。

@@ -1,40 +1,58 @@
 #!/usr/bin/env python3
-"""ControlDeck ノードの代理（SteamOS のゲーム用 PC 向け。標準ライブラリだけ）。
+"""ControlDeck ノードの代理（SteamOS のゲーム用 PC 向け。標準ライブラリだけ・常駐は最小の芯だけ）。
 
-1 つのプロセスが、手元の llama-server を起こす・止める・見張り、外への口は 1 つだけ（鍵つき・TLS）。
-- /v1/*  : 手元の llama-server（127.0.0.1）へ中継。busy のときは 503（X-Node-Busy）で断る。
-- /status・/health : この代理が自分で答える（形は README.md「/status の形」）。
-- ゲーム中の見張り（既定 2 秒ごと）: ゲーム中なら busy にし、走っている依頼を中断し、llama-server を止めて GPU を空ける。
-  ゲームが終わって resume_delay（既定 120 秒）待ち、起こし直して読み込みが済んだら busy を外す。
-- 手動の「使わない」: POST /control/disable・/control/enable、または state_dir/disabled というファイル 1 つ。
+芯（常に動く・1 本の selectors の輪＋見張りの 1 本。接続ごとのスレッドは作らない）:
+- 受付の口 1 つ（鍵つき・TLS）。/v1/* は手元の llama-swap（127.0.0.1）へ中継。busy のときは 503（X-Node-Busy）で断る。
+- /status・/health・/control/events は芯が自分で答える（形は README.md「/status の形」）。
+- ゲーム中・配信中（SteamShine）の見張り（既定 2 秒ごと）: busy にし、走っている依頼を中断し、llama-swap を止めて GPU と RAM を返す。
+  終わって resume_delay（既定 120 秒）待ち、起こし直す。
+- 子（llama-swap・llama-server）の見張り: 応答なし・落ちた・メモリの枯渇で子だけを起こし直す（繰り返すなら一定時間あきらめて知らせる）。
+- systemd の見張り（Type=notify・WatchdogSec）へ ping。輪と見張りの両方が回っているときだけ送る。
+- 最後に正常だった版（last-known-good）の印。ループのときの戻しは壊れた版のコードに頼らない別の台本（guard.sh）が行う。
+
+必要時起動（芯に読み込まない）: 電源・更新・戻し・ログ・診断・モデルの管理は、要求が来たときだけ `agentops.py`（別のプロセス）を起こし、
+終わったら閉じる。任意のシェルを動かす口は無い（決まった操作の名前だけを受ける）。
 鍵は Authorization: Bearer <鍵>。設定には sha256 だけ保存する（鍵は genkey で 1 度だけ表示）。
 """
 from __future__ import annotations
 
-import argparse
-import hashlib
-import hmac
-import http.client
-import http.server
+import errno
+import gc
 import json
 import os
-import secrets
+import selectors
 import signal
 import socket
-import ssl
-import subprocess
 import sys
 import threading
 import time
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gamedetect  # noqa: E402
 
-__version__ = "0.1.0"  # 版の置き場はここ 1 か所（packaging/package.py と Release のタグ node-agent-v<版> がこれを読む）
-VERSION = __version__
+__version__ = "0.2.0"  # 版の置き場はここ 1 か所（packaging/package.py と Release のタグ node-agent-v<版> がこれを読む）
+def _installed_version() -> str:
+    """版のフォルダの VERSION（パッケージが書く。開発用の版 <版>-dev.<時刻> もここ）。無ければ __version__。"""
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "VERSION"), encoding="utf-8") as f:
+            v = f.read().strip()
+        return v if v and len(v) <= 40 else __version__
+    except OSError:
+        return __version__
+
+
+VERSION = _installed_version()
 SCHEMA = "controldeck-node/1"
-HOP = {"connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "proxy-authorization", "proxy-authenticate", "host"}
+HERE = os.path.dirname(os.path.abspath(__file__))
+HOP = {"connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "proxy-authorization", "proxy-authenticate", "host",
+       "authorization", "content-length"}
+# SteamShine（Sunshine）の口は基準（既定 47989）からのずらし（src/network.cpp の map_port）: -5・0・+1・+2・+9・+10・+11・+21。mDNS 5353。
+STEAMSHINE_OFFSETS = (-5, 0, 1, 2, 9, 10, 11, 21)
+STEAMSHINE_BASE = 47989
+OPS_MAX = 2                      # 同時に起こす操作の処理の上限
+HEAD_MAX = 16 * 1024
+BODY_MAX = {"/v1": 64 * 1024 * 1024, "/control": 64 * 1024}
+OUT_HIGH = 1024 * 1024           # 依頼者へ書き切れていない分がこれを超えたら上流の読みを止める（大きなバッファを持たない）
 
 DEFAULTS: dict = {
     "node_id": "steamos-pc",
@@ -51,36 +69,69 @@ DEFAULTS: dict = {
     "start_timeout": 600.0,                   # モデルの読み込みの上限
     "stop_timeout": 15.0,
     "gpu_vendor": "auto",
+    "upstream_timeout": 3600,
+    "lkg_after_s": 300,                       # この時間、芯が健康に回り続けたら「最後に正常だった版」とする
     "game": {"ignore_app_ids": [], "extra_game_patterns": [], "steam_library_dirs": ["~/.local/share/Steam/steamapps"],
              "fdinfo": {"enabled": False, "min_vram_mb": 1024, "exclude_comm": []}},
+    # SteamShine（同じ PC の配信のホスト）: 配信中はゲーム中と同じに扱う。serverinfo は SteamShine が動いているときだけ 10 秒に 1 回
+    "steamshine": {"enabled": True, "serverinfo_url_port": 47989, "conf": "~/.config/steamshine/sunshine.conf"},
+    # 子の見張り: 応答なしが続いた・メモリが枯れた・落ちたら子だけ起こし直す。window の中で max_restarts を超えたら window だけあきらめる
+    "child": {"health_fail_limit": 5, "min_mem_available_mb": 768, "max_restarts": 3, "restart_window_s": 600, "scope": True,
+              "memory_max": ""},
+    # 遠隔の操作（ペア済みの鍵だけ）。決まった操作だけを受ける。開発用の署名なしの更新は、ここを true にした機械だけ
+    "remote_ops": {"power": True, "update": True, "logs": True, "models": True, "allow_dev_unsigned": False, "max_package_mb": 16},
     # llama-swap（MIT）を llama-server の前に置き、モデル名で読み込み・入れ替えをさせる。自前では入れ替えを書かない。
     "swap": {"binary": "~/controldeck-node/bin/llama-swap", "port": 8081,
              "hold_seconds": 300,                # 切り替えた直後に保つ時間。この間の別モデルの依頼は busy_switching で断る
              "switch_wait": 600,                 # 切り替え中の依頼を待たせる上限（秒）
              "preload": "",                      # 起動（復帰）後に先に読み込むモデル。済むまで busy=loading
              "switch_cost_seconds": 60,          # /status の switch_cost の目安（実測で直す）
+             "ttl": 600,                         # 使われないモデルを外すまでの秒（VRAM と RAM を返す）。0 は外さない
+             "start_port": 5800,                 # llama-server に割り当てる口の始まり（SteamShine の 47984〜48010 と重ならない）
              "extra_yaml": ""},                  # llama-swap の設定へそのまま足す（matrix で複数同時など）
+    # mmap で読む（--no-mmap・--mlock は既定で使わない。RAM に全部載せない）
     "llama": {"binary": "~/controldeck-node/llama.cpp/build/bin/llama-server", "parallel": 2, "ctx": 16384, "ngl": 99,
               "extra_args": []},
     "models_dir": "~/controldeck-node/models",   # *.gguf は全部「置いてあるモデル」（別名はファイル名）
-    "models": {},                                # 別名 → {"file", "ctx", "parallel", "extra_args"}（上書き）
+    "models": {},                                # 別名 → {"file", "ctx", "parallel", "ngl", "extra_args"}（上書き）
 }
 
 
 def deep_merge(base: dict, over: dict) -> dict:
-    out = dict(base)
+    """入れ子の dict も写す（DEFAULTS を共有しない）。"""
+    out = {k: deep_merge(v, {}) if isinstance(v, dict) else (list(v) if isinstance(v, list) else v) for k, v in base.items()}
     for k, v in over.items():
         out[k] = deep_merge(base[k], v) if isinstance(v, dict) and isinstance(base.get(k), dict) else v
     return out
 
 
 def load_config(path: str | os.PathLike) -> dict:
-    p = Path(path).expanduser()
-    return deep_merge(DEFAULTS, json.loads(p.read_text(encoding="utf-8")) if p.exists() else {})
+    p = os.path.expanduser(str(path))
+    raw = {}
+    if os.path.exists(p):
+        with open(p, encoding="utf-8") as f:
+            raw = json.load(f)
+    cfg = deep_merge(DEFAULTS, raw)
+    cfg["_config_path"] = p
+    return cfg
 
 
 def is_loopback(host: str) -> bool:
     return host in ("127.0.0.1", "::1", "localhost")
+
+
+def steamshine_ports(conf_path: str) -> set[int]:
+    """SteamShine の口（設定 port = N があればそれを基準に）。読めなければ既定の基準。"""
+    base = STEAMSHINE_BASE
+    try:
+        with open(os.path.expanduser(conf_path), encoding="utf-8", errors="replace") as f:
+            for line in f:
+                k, _, v = line.partition("=")
+                if k.strip() == "port" and v.strip().isdigit():
+                    base = int(v.strip())
+    except OSError:
+        pass
+    return {base + o for o in STEAMSHINE_OFFSETS} | {5353}
 
 
 def validate_config(cfg: dict) -> list[str]:
@@ -91,45 +142,164 @@ def validate_config(cfg: dict) -> list[str]:
         problems.append("TLS なしで聞けるのは loopback か trusted_tunnel=true（WireGuard/Tailscale の中）のときだけ")
     if not available_models(cfg):
         problems.append("置いてあるモデルがありません（models_dir の *.gguf か models の設定）")
+    reserved = steamshine_ports(cfg["steamshine"]["conf"])
+    for name, port in (("listen_port", cfg["listen_port"]), ("swap.port", cfg["swap"]["port"])):
+        if int(port or 0) in reserved:
+            problems.append(f"{name}={port} は SteamShine の口と重なります（{sorted(reserved)} を避ける）")
+    if cfg["listen_port"] and cfg["listen_port"] == cfg["swap"]["port"]:
+        problems.append("listen_port と swap.port が同じです")
     return problems
 
 
 def available_models(cfg: dict) -> dict[str, dict]:
     """置いてあるモデル。別名 → {file, ctx, parallel, extra_args}。models_dir の *.gguf（別名はファイル名）と設定の models。"""
     out: dict[str, dict] = {}
-    d = Path(cfg["models_dir"]).expanduser()
+    d = os.path.expanduser(cfg["models_dir"])
     base = {"ctx": cfg["llama"]["ctx"], "parallel": cfg["llama"]["parallel"], "extra_args": []}
-    if d.is_dir():
-        for f in sorted(d.glob("*.gguf")):
-            out[f.stem] = {**base, "file": str(f)}
+    try:
+        names = sorted(n for n in os.listdir(d) if n.endswith(".gguf"))
+    except OSError:
+        names = []
+    for n in names:
+        out[n[:-5]] = {**base, "file": os.path.join(d, n)}
     for alias, m in cfg["models"].items():
-        f = Path(os.path.expanduser(m.get("file", ""))) if m.get("file") else None
-        if f is not None and not f.is_absolute():
-            f = d / f
-        if f is not None and f.exists():
-            out[alias] = {**base, **m, "file": str(f)}
+        f = os.path.expanduser(m.get("file", "")) if m.get("file") else ""
+        if f and not os.path.isabs(f):
+            f = os.path.join(d, f)
+        if f and os.path.exists(f):
+            out[alias] = {**base, **m, "file": f}
     return out
 
 
 def swap_yaml(cfg: dict) -> str:
-    """llama-swap の設定（models の cmd は ${PORT} を llama-swap が割り当てる）。ttl は 0（自動では外さない）。"""
+    """llama-swap の設定（models の cmd は ${PORT} を llama-swap が割り当てる）。ttl で使われないモデルを外す（VRAM と RAM を返す）。"""
     ll = cfg["llama"]
-    lines = ["healthCheckTimeout: %d" % int(cfg["start_timeout"]), "models:"]
+    lines = ["healthCheckTimeout: %d" % int(cfg["start_timeout"]), "startPort: %d" % int(cfg["swap"]["start_port"]), "models:"]
+    ttl = int(cfg["swap"]["ttl"] or 0)
     for alias, m in available_models(cfg).items():
         cmd = [os.path.expanduser(ll["binary"]), "--host", "127.0.0.1", "--port", "${PORT}", "-m", m["file"],
-               "--parallel", str(m["parallel"]), "-c", str(m["ctx"]), "-ngl", str(ll["ngl"]), "--alias", alias, "--metrics",
+               "--parallel", str(m["parallel"]), "-c", str(m["ctx"]), "-ngl", str(m.get("ngl", ll["ngl"])), "--alias", alias, "--metrics",
                *ll["extra_args"], *m["extra_args"]]
-        lines += [f'  {json.dumps(alias)}:', "    ttl: 0", "    cmd: |"] + ["      " + " ".join(json.dumps(c) if " " in c else c for c in cmd)]
+        lines += [f'  {json.dumps(alias)}:', f"    ttl: {ttl}", "    cmd: |"] + ["      " + " ".join(json.dumps(c) if " " in c else c for c in cmd)]
     if cfg["swap"]["extra_yaml"]:
         lines.append(cfg["swap"]["extra_yaml"])
     return "\n".join(lines) + "\n"
 
 
 def key_ok(cfg: dict, header: str | None) -> bool:
+    import hashlib
+    import hmac
+
     if not header or not header.lower().startswith("bearer ") or not cfg["api_key_sha256"]:
         return False
     given = hashlib.sha256(header[7:].strip().encode()).hexdigest()
     return hmac.compare_digest(given, cfg["api_key_sha256"])
+
+
+# ---------------------------------------------------------------- 状態のファイル（出来事・監査）
+def state_path(cfg: dict, *parts: str) -> str:
+    return os.path.join(os.path.expanduser(cfg["state_dir"]), *parts)
+
+
+def append_jsonl(path: str, obj: dict) -> None:
+    """1 行を追記（O_APPEND。guard.sh・install.sh も同じファイルへ書くので小さな 1 行ずつ）。"""
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, (json.dumps(obj, ensure_ascii=False) + "\n").encode())
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def emit(cfg: dict, kind: str, **detail) -> None:
+    """出来事（メインサーバーが /control/events で拾い、掲示板と通知へ出す）。ts は一意の並び（ナノ秒）。"""
+    append_jsonl(state_path(cfg, "events.jsonl"), {"ts": time.time_ns(), "at": time.strftime("%Y-%m-%dT%H:%M:%S"), "kind": kind,
+                                                   "version": VERSION, **detail})
+
+
+def audit(cfg: dict, op: str, result: str, peer: str = "", **detail) -> None:
+    append_jsonl(state_path(cfg, "audit.jsonl"), {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "op": op, "result": result,
+                                                  "peer": peer, **detail})
+
+
+def read_events(cfg: dict, after: int, limit: int = 100) -> list[dict]:
+    """after（ts）より新しい出来事。ファイルの末尾だけ読む（大きなバッファを持たない）。"""
+    out: list[dict] = []
+    for line in tail_lines(state_path(cfg, "events.jsonl"), 400):
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(ev, dict) and int(ev.get("ts") or 0) > after:
+            out.append(ev)
+    return out[:limit]
+
+
+def tail_lines(path: str, n: int, max_bytes: int = 256 * 1024) -> list[str]:
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - max_bytes))
+            data = f.read()
+    except OSError:
+        return []
+    lines = data.decode("utf-8", "replace").splitlines()
+    if size > max_bytes and lines:
+        lines = lines[1:]          # 途中から読んだ最初の行は捨てる
+    return lines[-n:]
+
+
+def trim_jsonl(path: str, keep: int = 300) -> None:
+    """起動のときだけ、出来事のファイルを末尾 keep 行に詰める（原子的に置き換える）。"""
+    lines = tail_lines(path, keep)
+    if not lines:
+        return
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def sd_notify(msg: str) -> bool:
+    """systemd へ知らせる（Type=notify の READY=1・WatchdogSec の WATCHDOG=1）。NOTIFY_SOCKET が無ければ何もしない。"""
+    addr = os.environ.get("NOTIFY_SOCKET")
+    if not addr:
+        return False
+    if addr[0] == "@":
+        addr = "\0" + addr[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.connect(addr)
+            s.sendall(msg.encode())
+        return True
+    except OSError:
+        return False
+
+
+def http_get_raw(port: int, path: str, timeout: float = 2.0, method: str = "GET") -> tuple[int, bytes]:
+    """127.0.0.1 への小さな HTTP/1.0 の要求（http.client を読み込まない）。(状態, 本文)。"""
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
+        s.sendall(f"{method} {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n".encode())
+        buf = bytearray()
+        while len(buf) < 4 * 1024 * 1024:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+    head, _, body = bytes(buf).partition(b"\r\n\r\n")
+    try:
+        code = int(head.split(b" ", 2)[1])
+    except (IndexError, ValueError):
+        code = 0
+    return code, body
 
 
 class Aborted(Exception):
@@ -137,18 +307,18 @@ class Aborted(Exception):
 
 
 class Inflight:
-    """走っている依頼の登録。abort_all で上流の接続を切り、待っている読みを起こす。"""
+    """走っている依頼の登録。abort_all は印を付けて輪を起こす（上流を切るのは輪の仕事）。"""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._items: dict[int, dict] = {}
         self._n = 0
+        self.wake = lambda: None
 
-    def add(self, conn: http.client.HTTPConnection) -> int:
+    def add(self, conn) -> int:
         with self._lock:
             self._n += 1
-            # getresponse() が接続を閉じ扱いにしても止められるよう、ソケットを控えておく
-            self._items[self._n] = {"conn": conn, "sock": conn.sock, "aborted": None}
+            self._items[self._n] = {"conn": conn, "aborted": None}
             return self._n
 
     def remove(self, token: int) -> None:
@@ -169,33 +339,27 @@ class Inflight:
             items = list(self._items.values())
             for it in items:
                 it["aborted"] = reason
-        for it in items:
-            try:
-                if it["sock"] is not None:
-                    it["sock"].shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                it["conn"].close()
-            except OSError:
-                pass
+        if items:
+            self.wake()
         return len(items)
 
 
 class Supervisor:
-    """llama-server と busy の状態を持つ。tick() を poll_interval ごとに呼ぶ（試験は時刻と /proc の根を差し替えて呼ぶ）。"""
+    """llama-swap と busy の状態を持つ。tick() を poll_interval ごとに呼ぶ（試験は時刻と /proc の根を差し替えて呼ぶ）。"""
 
-    def __init__(self, cfg: dict, proc_root: str = "/proc", sys_root: str = "/sys", clock=time.time, popen=subprocess.Popen,
+    def __init__(self, cfg: dict, proc_root: str = "/proc", sys_root: str = "/sys", clock=time.time, popen=None,
                  http_get=None) -> None:
         self.cfg = cfg
-        self.proc_root, self.sys_root, self.clock, self.popen = proc_root, sys_root, clock, popen
+        self.proc_root, self.sys_root, self.clock = proc_root, sys_root, clock
+        self._popen = popen
         self.http_get = http_get or self._http_get
+        self.fetch_serverinfo = self._fetch_serverinfo
         self.inflight = Inflight()
-        self.state_dir = Path(cfg["state_dir"]).expanduser()
-        self.proc: subprocess.Popen | None = None
+        self.state_dir = os.path.expanduser(cfg["state_dir"])
+        self.proc = None
         self.server_state = "stopped"         # stopped | starting | running | stopping
         self.started_at = 0.0
-        self.game: gamedetect.Game | None = None   # 「ゲーム中」と確定した相手
+        self.game: gamedetect.Game | None = None   # 「ゲーム中・配信中」と確定した相手
         self.game_since: float | None = None
         self.last_game_seen = 0.0
         self._seen = 0
@@ -206,53 +370,87 @@ class Supervisor:
         self.waiting_for: dict[int, str] = {}      # 切り替え待ちの依頼 → モデル名
         self.last_error: str | None = None
         self.lock = threading.RLock()
+        self.slots: dict | None = None
+        self.child_fail = 0
+        self.child_restarts: list[tuple[float, str]] = []
+        self.child_paused_until = 0.0
+        self.power_until = 0.0
+        self.pending_power: str | None = None
+        self.restart_swap = False
+        self._ticks = 0
+        self._serverinfo = (0.0, False)
+        self.boot_mono = time.monotonic()
+        self.loop_beat = time.monotonic()
+        self.tick_beat = time.monotonic()
+        self.lkg_marked = False
+        self.detached: list = []                    # 手を離した操作の処理（終わったら回収する）
 
     # ---- 手動の使わない
     @property
-    def disabled_file(self) -> Path:
-        return self.state_dir / "disabled"
+    def disabled_file(self) -> str:
+        return os.path.join(self.state_dir, "disabled")
 
     def manual_disabled(self) -> bool:
-        return self._manual_api or self.disabled_file.exists()
+        return self._manual_api or os.path.exists(self.disabled_file)
 
     def set_manual(self, off: bool) -> None:
         with self.lock:
-            self.state_dir.mkdir(parents=True, exist_ok=True)
+            os.makedirs(self.state_dir, exist_ok=True)
             if off:
-                self.disabled_file.write_text("1")
+                with open(self.disabled_file, "w") as f:
+                    f.write("1")
             else:
-                self.disabled_file.unlink(missing_ok=True)
+                try:
+                    os.unlink(self.disabled_file)
+                except FileNotFoundError:
+                    pass
             self._manual_api = False
         self.tick()
 
-    # ---- 上流（llama-server）
+    # ---- 上流（llama-swap）
     def _http_get(self, path: str, timeout: float = 2.0):
-        c = http.client.HTTPConnection("127.0.0.1", self.cfg["swap"]["port"], timeout=timeout)
-        try:
-            c.request("GET", path)
-            r = c.getresponse()
-            return r.status, r.read()
-        finally:
-            c.close()
+        return http_get_raw(self.cfg["swap"]["port"], path, timeout)
+
+    def http_get_post(self, path: str) -> None:
+        http_get_raw(self.cfg["swap"]["port"], path, 3.0, method="POST")
+
+    def popen(self, cmd, **kw):
+        if self._popen is not None:
+            return self._popen(cmd, **kw)
+        import subprocess
+
+        return subprocess.Popen(cmd, **kw)
 
     def _build_cmd(self) -> list[str]:
-        return [os.path.expanduser(self.cfg["swap"]["binary"]), "-config", str(self.state_dir / "llama-swap.yaml"),
-                "-listen", f"127.0.0.1:{self.cfg['swap']['port']}"]
+        cmd = [os.path.expanduser(self.cfg["swap"]["binary"]), "-config", os.path.join(self.state_dir, "llama-swap.yaml"),
+               "-listen", f"127.0.0.1:{self.cfg['swap']['port']}"]
+        ch = self.cfg["child"]
+        if ch.get("scope") and self._popen is None and _which("systemd-run"):
+            # 子は代理の cgroup の外（自分の scope）に置く: 代理の MemoryMax が推論に効かず、子の使用量も分けて見える
+            scope = ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit=controldeck-node-swap-{int(time.time())}"]
+            if ch.get("memory_max"):
+                scope += ["-p", f"MemoryMax={ch['memory_max']}"]
+            cmd = scope + ["--"] + cmd
+        return cmd
 
     def _start(self) -> None:
+        import subprocess
+
         try:
-            self.state_dir.mkdir(parents=True, exist_ok=True)
-            (self.state_dir / "llama-swap.yaml").write_text(swap_yaml(self.cfg))
-            self.proc = self.popen(self._build_cmd(), stdin=subprocess.DEVNULL, start_new_session=True,
-                                   stdout=open(self._log_path(), "ab"), stderr=subprocess.STDOUT)
+            os.makedirs(self.state_dir, exist_ok=True)
+            with open(os.path.join(self.state_dir, "llama-swap.yaml"), "w") as f:
+                f.write(swap_yaml(self.cfg))
+            with open(self._log_path(), "ab") as log:
+                self.proc = self.popen(self._build_cmd(), stdin=subprocess.DEVNULL, start_new_session=True, stdout=log,
+                                       stderr=subprocess.STDOUT)
             self.server_state, self.started_at, self.last_error = "starting", self.clock(), None
-            self.loaded, self.switched_at = (), 0.0
+            self.loaded, self.switched_at, self.child_fail = (), 0.0, 0
         except OSError as exc:
             self.proc, self.server_state, self.last_error = None, "stopped", f"起動できません: {exc}"
 
-    def _log_path(self) -> Path:
-        self.state_dir.mkdir(parents=True, exist_ok=True)
-        return self.state_dir / "llama-server.log"
+    def _log_path(self) -> str:
+        os.makedirs(self.state_dir, exist_ok=True)
+        return os.path.join(self.state_dir, "llama-server.log")
 
     def _stop(self) -> None:
         p = self.proc
@@ -276,42 +474,94 @@ class Supervisor:
                     p.kill()
                 p.wait(timeout=5)
         self.proc, self.server_state = None, "stopped"
-        self.loaded, self.switched_at = (), 0.0
+        self.loaded, self.switched_at, self.slots = (), 0.0, None
 
-    def http_get_post(self, path: str) -> None:
-        c = http.client.HTTPConnection("127.0.0.1", self.cfg["swap"]["port"], timeout=3)
-        try:
-            c.request("POST", path)
-            c.getresponse().read()
-        finally:
-            c.close()
-
-    def refresh_loaded(self, now: float) -> None:
-        """llama-swap の /running から読み込み済みを知る。集合が変わったら切り替えの時刻を記録する。"""
+    def refresh_loaded(self, now: float) -> bool:
+        """llama-swap の /running から読み込み済みを知る。集合が変わったら切り替えの時刻を記録する。答えたら True。"""
         try:
             code, body = self.http_get("/running")
-            data = json.loads(body) if code == 200 else {}
+            data = json.loads(body) if code == 200 else None
         except (OSError, ValueError):
-            return
+            return False
+        if data is None:
+            return False
         items = data.get("running", []) if isinstance(data, dict) else data
         names = tuple(sorted(i["model"] for i in items if isinstance(i, dict) and i.get("state", "ready") == "ready" and "model" in i))
         if names != self.loaded:
             if set(names) - set(self.loaded):
                 self.switched_at = now
             self.loaded = names
+        return True
+
+    def _refresh_slots(self) -> None:
+        try:
+            code, body = self.http_get(f"/upstream/{self.loaded[0]}/slots") if self.loaded else (0, b"")
+            lst = json.loads(body) if code == 200 else None
+        except (OSError, ValueError):
+            lst = None
+        self.slots = ({"total": len(lst), "in_use": sum(1 for s in lst if isinstance(s, dict) and s.get("is_processing"))}
+                      if isinstance(lst, list) else None)
+
+    def _restart_child(self, reason: str, now: float) -> None:
+        """子だけを起こし直す。window の中で max_restarts を超えたら window の間あきらめて知らせる。"""
+        ch = self.cfg["child"]
+        self.child_restarts = [(t, r) for t, r in self.child_restarts if now - t < ch["restart_window_s"]] + [(now, reason)]
+        self.inflight.abort_all("server_down")
+        self._stop()
+        if len(self.child_restarts) > ch["max_restarts"]:
+            self.child_paused_until = now + ch["restart_window_s"]
+            self.last_error = f"推論の子が {ch['restart_window_s']} 秒に {len(self.child_restarts)} 回止まったので、しばらく起こしません（{reason}）"
+            emit(self.cfg, "child_giveup", reason=reason, restarts=len(self.child_restarts))
+        else:
+            self.last_error = f"推論の子を起こし直しました（{reason}）"
+            emit(self.cfg, "child_restart", reason=reason)
+
+    def mem_available_mb(self) -> int | None:
+        try:
+            with open(os.path.join(self.proc_root, "meminfo")) as f:
+                for line in f:
+                    if line.startswith("MemAvailable:"):
+                        return int(line.split()[1]) // 1024
+        except (OSError, ValueError, IndexError):
+            return None
+        return None
+
+    def _fetch_serverinfo(self) -> bool:
+        code, body = http_get_raw(int(self.cfg["steamshine"]["serverinfo_url_port"]), "/serverinfo", 1.0)
+        return code == 200 and gamedetect.serverinfo_busy(body)
+
+    def _streaming(self, procs, now: float):
+        ss = self.cfg["steamshine"]
+        if not ss.get("enabled"):
+            return None
+        found = gamedetect.detect_streaming(procs)
+        if found or not gamedetect.steamshine_running(procs):
+            return found
+        at, busy = self._serverinfo
+        if now - at >= 10:
+            try:
+                busy = bool(self.fetch_serverinfo())
+            except OSError:
+                busy = False
+            self._serverinfo = (now, busy)
+        return gamedetect.Game("steamshine", "steamshine", (), "配信中（SteamShine のアプリ）") if busy else None
 
     # ---- 見張り
     def tick(self) -> None:
         with self.lock:
             now = self.clock()
-            found = gamedetect.detect_game(self.cfg["game"], self.proc_root)
+            self._ticks += 1
+            procs = gamedetect.scan_processes(self.proc_root)
+            found = gamedetect.detect_game(self.cfg["game"], self.proc_root, procs) or self._streaming(procs, now)
             if found:
                 self.last_game_seen = now
                 self._seen += 1
                 if self.game is None and self._seen >= self.cfg["enter_polls"]:
                     self.game, self.game_since = found, now
-                    # 新しい依頼を断る（status が busy になる）→ 走っている依頼を中断 → llama-server を止めて VRAM を空ける
-                    self.inflight.abort_all("gaming")
+                    emit(self.cfg, "streaming_start" if found.source == "steamshine" else "game_start",
+                         app_id=found.app_id, name=found.name)
+                    # 新しい依頼を断る（status が busy になる）→ 走っている依頼を中断 → llama-swap を止めて VRAM と RAM を返す
+                    self.inflight.abort_all("streaming" if found.source == "steamshine" else "gaming")
                     if self.proc is not None:
                         self._stop()
                 elif self.game is not None:
@@ -319,19 +569,28 @@ class Supervisor:
             else:
                 self._seen = 0
                 if self.game is not None and now - self.last_game_seen >= self.cfg["resume_delay"]:
+                    emit(self.cfg, "streaming_end" if self.game.source == "steamshine" else "game_end", app_id=self.game.app_id)
                     self.game, self.game_since = None, None
-            want = self.game is None and not self.manual_disabled()
+            powering = self.power_until > now
+            want = self.game is None and not self.manual_disabled() and not powering and now >= self.child_paused_until
             if not want:
                 if self.proc is not None:
                     if self.manual_disabled() and self.game is None:
                         self.inflight.abort_all("manual")
                     self._stop()
+                self._after_tick(now)
                 return
+            if self.restart_swap and self.proc is not None:     # モデルの登録・消去の後（llama-swap に設定を読み直させる）
+                self.restart_swap = False
+                self.inflight.abort_all("server_down")
+                self._stop()
             if self.proc is None:
+                self.restart_swap = False
                 self._start()
             elif self.proc.poll() is not None:
-                self.last_error = f"llama-server が終了しました（コード {self.proc.returncode}）"
+                code = getattr(self.proc, "returncode", None)
                 self.proc, self.server_state = None, "stopped"   # 次の tick で起こし直す
+                self._restart_child(f"exited:{code}", now)
             elif self.server_state == "starting":
                 try:
                     status, _ = self.http_get("/health")
@@ -341,26 +600,52 @@ class Supervisor:
                     self.refresh_loaded(now)
                     pre = self.cfg["swap"]["preload"]
                     if pre and pre not in self.loaded:
-                        if not getattr(self, "_preloading", False):
+                        if not self._preloading:
                             self._preloading = True
                             threading.Thread(target=self._preload, args=(pre,), daemon=True).start()
                     else:
                         self.server_state = "running"
                         self._preloading = False
                 elif now - self.started_at > self.cfg["start_timeout"]:
-                    self.last_error = "モデルの読み込みが start_timeout を超えました"
-                    self._stop()
+                    self._restart_child("start_timeout", now)
             elif self.server_state == "running":
-                self.refresh_loaded(now)
+                if self.refresh_loaded(now):
+                    self.child_fail = 0
+                else:
+                    self.child_fail += 1
+                    if self.child_fail >= self.cfg["child"]["health_fail_limit"]:
+                        self._restart_child("no_response", now)
+                if self.server_state == "running" and self._ticks % 5 == 0:
+                    self._refresh_slots()
+            self._after_tick(now)
+
+    def _after_tick(self, now: float) -> None:
+        """5 回に 1 回だけのメモリの確認・最後に正常だった版の印・手を離した処理の回収。"""
+        if self._ticks % 5 == 0:
+            avail = self.mem_available_mb()
+            if (avail is not None and avail < self.cfg["child"]["min_mem_available_mb"] and self.proc is not None
+                    and self.loaded and not self.inflight.count()):
+                try:      # 載せたモデルを外して RAM を返す（llama-swap はそのまま）
+                    self.http_get_post("/api/models/unload")
+                    self.loaded = ()
+                    emit(self.cfg, "memory_low", available_mb=avail)
+                except OSError:
+                    pass
+            self.detached = [p for p in self.detached if p.poll() is None]
+        if self.pending_power and self.proc is None:
+            action, self.pending_power = self.pending_power, None
+            self.detached.append(start_op_process(self.cfg, "power", {"action": action}, detached=True))
+        self.tick_beat = time.monotonic()
+        if not self.lkg_marked and time.monotonic() - self.boot_mono >= self.cfg["lkg_after_s"]:
+            self.lkg_marked = mark_lkg(self.cfg)
 
     def _preload(self, model: str) -> None:
         try:
-            c = http.client.HTTPConnection("127.0.0.1", self.cfg["swap"]["port"], timeout=self.cfg["start_timeout"])
-            c.request("GET", f"/upstream/{model}/health")
-            c.getresponse().read()
-            c.close()
+            http_get_raw(self.cfg["swap"]["port"], f"/upstream/{model}/health", self.cfg["start_timeout"])
         except OSError:
             pass
+        finally:
+            self._preloading = False
 
     def block_switch(self, model: str | None, now: float | None = None) -> dict | None:
         """別のモデルへの切り替えを断るべきなら、その説明。読み込み済み・不明な名前・保つ時間を過ぎていれば None。"""
@@ -375,7 +660,9 @@ class Supervisor:
     # ---- busy
     def busy(self) -> tuple[bool, str | None]:
         if self.game is not None:
-            return True, "gaming"
+            return True, "streaming" if self.game.source == "steamshine" else "gaming"
+        if self.power_until > self.clock():
+            return True, "power"
         if self.manual_disabled():
             return True, "manual"
         if self.server_state == "starting":
@@ -387,17 +674,6 @@ class Supervisor:
     def status(self) -> dict:
         busy, reason = self.busy()
         gpu = gamedetect.read_gpu(self.sys_root, self.cfg["gpu_vendor"]).as_dict()
-        slots = None
-        if self.server_state == "running":
-            try:
-                code, body = self.http_get(f"/upstream/{self.loaded[0]}/slots") if self.loaded else (0, b"")
-                if code == 200:
-                    lst = json.loads(body)
-                    if not isinstance(lst, list):
-                        raise ValueError("slots")
-                    slots = {"total": len(lst), "in_use": sum(1 for s in lst if isinstance(s, dict) and s.get("is_processing"))}
-            except (OSError, ValueError):
-                pass
         now = self.clock()
         resume_at = None
         if self.game is not None and self.last_game_seen:
@@ -410,228 +686,894 @@ class Supervisor:
             "schema": SCHEMA,
             "node": {"id": self.cfg["node_id"], "kind": self.cfg["kind"], "agent_version": VERSION},
             "busy": busy, "reason": reason,
-            "since": self.game_since if reason == "gaming" else None,
+            "since": self.game_since if reason in ("gaming", "streaming") else None,
             "resume_at": resume_at,
             "game": self.game.as_dict() if self.game else None,
             "manual_disabled": self.manual_disabled(),
             "gpu": gpu,
             "server": {"state": self.server_state, "pid": self.proc.pid if self.proc else None,
                        "loaded": list(self.loaded), "available": sorted(avail),
-                       "slots": slots,
+                       "slots": self.slots,
                        "last_error": self.last_error},
             "switching": switching[0] if switching else None,
             "switch_cost": {"seconds": sw["switch_cost_seconds"], "hold_seconds": sw["hold_seconds"],
                             "hold_until": hold_until if hold_until and hold_until > now else None},
             "inflight": self.inflight.count(),
+            "ops": ops_enabled(self.cfg),
             "time": now,
         }
 
 
+def _which(name: str) -> str:
+    for d in os.environ.get("PATH", "/usr/bin:/bin").split(":"):
+        p = os.path.join(d, name)
+        if os.access(p, os.X_OK):
+            return p
+    return ""
+
+
+def ops_enabled(cfg: dict) -> list[str]:
+    r = cfg["remote_ops"]
+    out = ["diag", "events"]
+    if r.get("power"):
+        out.append("power")
+    if r.get("update"):
+        out += ["update", "rollback"]
+    if r.get("logs"):
+        out.append("logs")
+    if r.get("models"):
+        out.append("models")
+    return out
+
+
+def mark_lkg(cfg: dict) -> bool:
+    """この版を「最後に正常だった版」とする（版と設定の控え。guard.sh がループのときにここへ戻す）。"""
+    try:
+        sd = os.path.expanduser(cfg["state_dir"])
+        os.makedirs(sd, mode=0o700, exist_ok=True)
+        cur = ""
+        app = os.path.expanduser("~/controldeck-node/current")
+        if os.path.islink(app):
+            cur = os.path.basename(os.readlink(app))
+        ver = cur or VERSION
+        prev = ""
+        try:
+            with open(os.path.join(sd, "lkg")) as f:
+                prev = f.read().strip()
+        except OSError:
+            pass
+        src = cfg.get("_config_path")
+        if src and os.path.exists(src):
+            with open(src, "rb") as f:
+                data = f.read()
+            tmp = os.path.join(sd, "lkg-config.json.tmp")
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, os.path.join(sd, "lkg-config.json"))
+        with open(os.path.join(sd, "lkg.tmp"), "w") as f:
+            f.write(ver + "\n")
+        os.replace(os.path.join(sd, "lkg.tmp"), os.path.join(sd, "lkg"))
+        if prev != ver:
+            emit(cfg, "lkg", lkg=ver)
+        return True
+    except OSError:
+        return False
+
+
+# ---------------------------------------------------------------- 必要時起動の操作（agentops.py を別のプロセスで）
+def start_op_process(cfg: dict, op: str, payload: dict, *, detached: bool = False):
+    """agentops.py <op> を起こす。入力は stdin の JSON 1 つ（鍵・本文は渡さない）。detached は応答を待たない（電源）。"""
+    import subprocess
+
+    data = json.dumps({**payload, "config": cfg.get("_config_path", ""), "state_dir": os.path.expanduser(cfg["state_dir"]),
+                       "agent_dir": HERE, "version": VERSION}).encode()
+    p = subprocess.Popen([sys.executable, "-I", "-S", os.path.join(HERE, "agentops.py"), op], stdin=subprocess.PIPE,
+                         stdout=subprocess.DEVNULL if detached else subprocess.PIPE, stderr=subprocess.DEVNULL,
+                         start_new_session=True, close_fds=True)
+    try:
+        p.stdin.write(data)
+        p.stdin.close()
+    except OSError:
+        pass
+    return p
+
+
+# ---------------------------------------------------------------- 受付（1 本の selectors の輪）
+REASONS = {200: "OK", 202: "Accepted", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 409: "Conflict",
+           411: "Length Required", 413: "Payload Too Large", 429: "Too Many Requests", 431: "Request Header Fields Too Large",
+           500: "Internal Server Error", 502: "Bad Gateway", 503: "Service Unavailable", 504: "Gateway Timeout"}
+
+
 def busy_body(sup: Supervisor) -> dict:
     st = sup.status()
-    msg = {"gaming": "ゲーム中のため使えません", "manual": "手動で使わない設定です", "loading": "モデルを読み込み中です",
-           "server_down": "推論サーバが動いていません"}.get(st["reason"] or "", "使えません")
+    msg = {"gaming": "ゲーム中のため使えません", "streaming": "配信中（SteamShine）のため使えません", "manual": "手動で使わない設定です",
+           "loading": "モデルを読み込み中です", "server_down": "推論サーバが動いていません", "power": "電源の操作中です"}.get(st["reason"] or "", "使えません")
     return {"error": {"message": msg, "type": "node_busy", "code": st["reason"]}, "status": st}
 
 
-def make_handler(sup: Supervisor, cfg: dict):
-    class Handler(http.server.BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.0"      # 応答は接続を閉じて終える（ストリームもそのまま流せる）
-        server_version = "controldeck-node/" + VERSION
+class Conn:
+    __slots__ = ("sock", "peer", "state", "inbuf", "out", "method", "target", "path", "query", "headers", "need", "body", "file",
+                 "deadline", "up", "up_out", "token", "started", "close_after", "switching", "op", "op_buf", "op_deadline", "op_name",
+                 "paused")
 
-        def log_message(self, *a):  # 鍵・本文をログに出さない
+    def __init__(self, sock, peer: str, tls: bool) -> None:
+        self.sock, self.peer = sock, peer
+        self.state = "hs" if tls else "head"
+        self.inbuf, self.out = bytearray(), bytearray()
+        self.method = self.target = self.path = self.query = ""
+        self.headers: dict[str, str] = {}
+        self.need = 0
+        self.body = bytearray()
+        self.file = None
+        self.deadline = time.monotonic() + 30
+        self.up = None
+        self.up_out = b""
+        self.token = 0
+        self.started = False
+        self.close_after = False
+        self.switching = False
+        self.op = None
+        self.op_buf = bytearray()
+        self.op_deadline = 0.0
+        self.op_name = ""
+        self.paused = False
+
+
+class AgentServer:
+    """受付の口。接続ごとのスレッドを作らず、1 本の輪で受付・鍵・中継・必要時起動の操作の待ちを回す。"""
+
+    def __init__(self, cfg: dict, sup: Supervisor, lsock: socket.socket, ssl_ctx=None) -> None:
+        self.cfg, self.sup, self.lsock, self.ssl_ctx = cfg, sup, lsock, ssl_ctx
+        self.sel = selectors.DefaultSelector()
+        self.server_address = lsock.getsockname()
+        self._r, self._w = socket.socketpair()
+        for s in (self.lsock, self._r, self._w):
+            s.setblocking(False)
+        self.sel.register(self.lsock, selectors.EVENT_READ, ("listen", None))
+        self.sel.register(self._r, selectors.EVENT_READ, ("wake", None))
+        self.conns: set[Conn] = set()
+        self._masks: dict[int, int] = {}
+        self._stop = False
+        self._done = threading.Event()
+        self.ops_running = 0
+        sup.inflight.wake = self.wake
+
+    # ---- 輪
+    def wake(self) -> None:
+        try:
+            self._w.send(b"x")
+        except OSError:
             pass
 
-        def _json(self, code: int, obj: dict, extra: dict | None = None) -> None:
-            body = json.dumps(obj, ensure_ascii=False).encode()
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            for k, v in (extra or {}).items():
-                self.send_header(k, v)
-            self.end_headers()
-            self.wfile.write(body)
+    def shutdown(self) -> None:
+        self._stop = True
+        self.wake()
+        self._done.wait(5)
 
-        def _auth(self) -> bool:
-            if key_ok(cfg, self.headers.get("Authorization")):
-                return True
-            self._json(401, {"error": {"message": "鍵が必要です", "type": "unauthorized"}}, {"WWW-Authenticate": "Bearer"})
-            return False
-
-        def _busy_503(self) -> None:
-            body = busy_body(sup)
-            self._json(503, body, {"X-Node-Busy": body["error"]["code"] or "busy", "Retry-After": "30"})
-
-        def do_GET(self):
-            self._route()
-
-        def do_POST(self):
-            self._route()
-
-        def _route(self):
-            if not self._auth():
-                return
-            path = self.path.split("?", 1)[0]
-            if path == "/status":
-                return self._json(200, sup.status())
-            if path == "/health":
-                st = sup.status()
-                if st["busy"]:
-                    return self._json(503, {"status": "busy", "busy": True, "reason": st["reason"], "game": st["game"]},
-                                      {"X-Node-Busy": st["reason"] or "busy"})
-                return self._json(200, {"status": "ok", "busy": False, "reason": None, "game": None})
-            if path in ("/control/disable", "/control/enable") and self.command == "POST":
-                sup.set_manual(path.endswith("disable"))
-                return self._json(200, {"manual_disabled": sup.manual_disabled()})
-            if path == "/v1/models" and self.command == "GET":
-                return self._models()
-            if path.startswith("/v1/") or path == "/v1":
-                return self._proxy()
-            self._json(404, {"error": {"message": "not found", "type": "not_found"}})
-
-        def _models(self):
-            """置いてある全部を返し、読み込み済みに loaded の印を付ける。busy のときは 503（ゲートウェイが外す）。"""
-            if sup.busy()[0]:
-                return self._busy_503()
-            loaded = set(sup.loaded)
-            data = [{"id": a, "object": "model", "owned_by": cfg["node_id"], "loaded": a in loaded,
-                     "ctx": m["ctx"], "parallel": m["parallel"]} for a, m in available_models(cfg).items()]
-            self._json(200, {"object": "list", "data": data})
-
-        def _proxy(self):
-            busy, _ = sup.busy()
-            if busy:
-                return self._busy_503()
-            n = int(self.headers.get("Content-Length") or 0)
-            data = self.rfile.read(n) if n else None
-            model = None
-            if data:
+    def serve_forever(self) -> None:
+        try:
+            while not self._stop:
+                for key, mask in self.sel.select(0.5):
+                    kind, c = key.data
+                    try:
+                        if kind == "listen":
+                            self._accept()
+                        elif kind == "wake":
+                            try:
+                                self._r.recv(4096)
+                            except OSError:
+                                pass
+                        elif kind == "client":
+                            self._client_event(c, mask)
+                        elif kind == "up":
+                            self._up_event(c, mask)
+                        elif kind == "op":
+                            self._op_event(c)
+                    except Exception as exc:  # noqa: BLE001 - 1 つの接続の失敗で輪を止めない
+                        self.sup.last_error = f"受付の例外: {exc.__class__.__name__}"
+                        if c is not None:
+                            self._close(c)
+                self._housekeeping()
+                self.sup.loop_beat = time.monotonic()
+        finally:
+            for c in list(self.conns):
+                self._close(c)
+            for s in (self.lsock, self._r, self._w):
                 try:
-                    model = json.loads(data).get("model")
-                except (ValueError, AttributeError):
-                    model = None
-            held = sup.block_switch(model)
-            if held:   # 切り替えた直後は別のモデルへ替えない。ゲートウェイは別のノードへ回せる
-                body = {"error": {"message": "切り替えに時間がかかります（直前に別のモデルへ切り替えたばかり）", "type": "node_busy",
-                                  "code": "busy_switching"}, "switch_cost": held}
-                return self._json(503, body, {"X-Node-Busy": "switching", "Retry-After": str(max(1, int(held["hold_until"] - sup.clock())))})
-            switching = bool(model) and model not in sup.loaded
-            timeout = cfg["swap"]["switch_wait"] if switching else cfg.get("upstream_timeout", 3600)
-            conn = http.client.HTTPConnection("127.0.0.1", cfg["swap"]["port"], timeout=timeout)
-            try:
-                conn.connect()
-            except OSError:
-                return self._busy_503()   # 上流に届かない（止まった直後）。開始前なのでゲートウェイは次へ回せる
-            token = sup.inflight.add(conn)
-            if switching:
-                sup.waiting_for[token] = model
-            started = False
-            try:
-                hdrs = {k: v for k, v in self.headers.items() if k.lower() not in HOP and k.lower() not in ("authorization", "content-length")}
-                if data is not None:
-                    hdrs["Content-Length"] = str(len(data))
-                try:
-                    conn.request(self.command, self.path, body=data, headers=hdrs)
-                    resp = conn.getresponse()
-                except socket.timeout:
-                    if sup.inflight.aborted(token):
-                        return self._busy_503()
-                    return self._json(504, {"error": {"message": "モデルの切り替えが switch_wait を超えました", "type": "node_busy",
-                                                      "code": "busy_switching"}}, {"X-Node-Busy": "switching"})
-                except (OSError, http.client.HTTPException):
-                    reason = sup.inflight.aborted(token)
-                    if reason or not sup.busy()[0]:
-                        # 開始前の失敗は busy の 503（ゲートウェイが次のノードへ回せる）
-                        return self._busy_503() if reason else self._json(502, {"error": {"message": "上流に届きません", "type": "bad_gateway"}})
-                    return self._busy_503()
-                sup.waiting_for.pop(token, None)
-                self.send_response(resp.status)
-                for k, v in resp.getheaders():
-                    if k.lower() not in HOP:
-                        self.send_header(k, v)
-                self.end_headers()
-                started = True
-                while True:
-                    chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(4096)
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    self.wfile.flush()
-                reason = sup.inflight.aborted(token)
-                if reason:
-                    raise Aborted(reason)
-            except (OSError, http.client.HTTPException, Aborted) as exc:
-                reason = sup.inflight.aborted(token) or (exc.args[0] if isinstance(exc, Aborted) else None)
-                if started and reason:
-                    self._send_abort_event(reason)
-            finally:
-                sup.inflight.remove(token)
-                sup.waiting_for.pop(token, None)
-                try:
-                    conn.close()
+                    s.close()
                 except OSError:
                     pass
+            self.sel.close()
+            self._done.set()
 
-        def _send_abort_event(self, reason: str) -> None:
-            msg = {"gaming": "中断: ゲーム中のため推論を止めました", "manual": "中断: 手動で使わない設定になりました"}.get(reason, "中断")
-            ev = {"error": {"message": msg, "type": "node_busy", "code": reason}}
+    def _set(self, sock, data, read: bool, write: bool) -> None:
+        if sock is None:
+            return
+        fd = sock.fileno()
+        if fd < 0:
+            return
+        mask = (selectors.EVENT_READ if read else 0) | (selectors.EVENT_WRITE if write else 0)
+        cur = self._masks.get(fd)
+        if mask == 0:
+            if cur is not None:
+                self.sel.unregister(sock)
+                self._masks.pop(fd, None)
+        elif cur is None:
+            self.sel.register(sock, mask, data)
+            self._masks[fd] = mask
+        elif cur != mask:
+            self.sel.modify(sock, mask, data)
+            self._masks[fd] = mask
+
+    def _drop(self, sock) -> None:
+        if sock is None:
+            return
+        try:
+            fd = sock.fileno()
+            if fd >= 0 and fd in self._masks:
+                self.sel.unregister(sock)
+                self._masks.pop(fd, None)
+        except (OSError, ValueError, KeyError):
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    def _accept(self) -> None:
+        while True:
             try:
-                self.wfile.write(("data: " + json.dumps(ev, ensure_ascii=False) + "\n\n").encode())
-                self.wfile.flush()
+                sock, addr = self.lsock.accept()
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError:
+                return
+            sock.setblocking(False)
+            tls = self.ssl_ctx is not None
+            if tls:
+                try:
+                    sock = self.ssl_ctx.wrap_socket(sock, server_side=True, do_handshake_on_connect=False)
+                except OSError:
+                    sock.close()
+                    continue
+            c = Conn(sock, str(addr[0]) if addr else "", tls)
+            self.conns.add(c)
+            self._set(c.sock, ("client", c), True, False)
+
+    # ---- 読み書き
+    def _recv(self, sock) -> bytes | None:
+        """読めた分（無ければ b""）。相手が閉じたら None。"""
+        import_ssl = sys.modules.get("ssl")
+        buf = bytearray()
+        while True:
+            try:
+                chunk = sock.recv(65536)
+            except (BlockingIOError, InterruptedError):
+                break
+            except OSError as exc:
+                if import_ssl is not None and isinstance(exc, (import_ssl.SSLWantReadError, import_ssl.SSLWantWriteError)):
+                    break
+                return None if not buf else bytes(buf)
+            if not chunk:
+                return None if not buf else bytes(buf)
+            buf += chunk
+            if len(buf) >= 256 * 1024 or (import_ssl is None or not hasattr(sock, "pending")) and len(chunk) < 65536:
+                if not (hasattr(sock, "pending") and sock.pending()):
+                    break
+        return bytes(buf)
+
+    def _send(self, sock, data) -> int:
+        ssl_mod = sys.modules.get("ssl")
+        try:
+            return sock.send(data)
+        except (BlockingIOError, InterruptedError):
+            return 0
+        except OSError as exc:
+            if ssl_mod is not None and isinstance(exc, (ssl_mod.SSLWantReadError, ssl_mod.SSLWantWriteError)):
+                return 0
+            raise
+
+    def _client_event(self, c: Conn, mask: int) -> None:
+        if c.state == "hs":
+            ssl_mod = sys.modules["ssl"]
+            try:
+                c.sock.do_handshake()
+                c.state = "head"
+                c.deadline = time.monotonic() + 30
+            except ssl_mod.SSLWantReadError:
+                self._set(c.sock, ("client", c), True, False)
+                return
+            except ssl_mod.SSLWantWriteError:
+                self._set(c.sock, ("client", c), False, True)
+                return
+            except OSError:
+                self._close(c)
+                return
+            self._set(c.sock, ("client", c), True, False)
+        if mask & selectors.EVENT_WRITE and c.out:
+            try:
+                n = self._send(c.sock, c.out)
+            except OSError:
+                self._close(c)
+                return
+            del c.out[:n]
+            if c.paused and len(c.out) < OUT_HIGH // 2 and c.up is not None:
+                c.paused = False
+                self._set(c.up, ("up", c), True, bool(c.up_out))
+        if mask & selectors.EVENT_READ or c.state == "head":
+            data = self._recv(c.sock)
+            if data is None:
+                if c.state in ("head", "body") or c.up is not None or c.op is not None:
+                    self._close(c)
+                    return
+            elif data and c.state in ("head", "body"):
+                self._feed(c, data)
+        if c.sock is None:
+            return
+        if not c.out and c.close_after and c.up is None and c.op is None:
+            self._close(c)
+            return
+        self._set(c.sock, ("client", c), c.state in ("head", "body", "proxy", "op"), bool(c.out))
+
+    def _feed(self, c: Conn, data: bytes) -> None:
+        if c.state == "head":
+            c.inbuf += data
+            idx = c.inbuf.find(b"\r\n\r\n")
+            if idx < 0:
+                if len(c.inbuf) > HEAD_MAX:
+                    self._respond(c, 431, {"error": {"message": "ヘッダが大きすぎます", "type": "bad_request"}})
+                return
+            head, rest = bytes(c.inbuf[:idx]), bytes(c.inbuf[idx + 4:])
+            c.inbuf = bytearray()
+            lines = head.decode("latin-1").split("\r\n")
+            try:
+                c.method, c.target, _ = lines[0].split(" ", 2)
+            except ValueError:
+                self._respond(c, 400, {"error": {"message": "要求の形が正しくありません", "type": "bad_request"}})
+                return
+            for line in lines[1:]:
+                k, _, v = line.partition(":")
+                c.headers[k.strip().lower()] = v.strip()
+            c.path, _, c.query = c.target.partition("?")
+            if "transfer-encoding" in c.headers:
+                self._respond(c, 411, {"error": {"message": "Content-Length が要ります", "type": "bad_request"}})
+                return
+            try:
+                c.need = int(c.headers.get("content-length") or 0)
+            except ValueError:
+                c.need = -1
+            if not self._authorized(c):
+                return
+            cap = self._body_cap(c)
+            if c.need < 0 or c.need > cap:
+                self._respond(c, 413, {"error": {"message": "本文が大きすぎます", "type": "bad_request"}})
+                return
+            if c.path == "/control/update" and c.method == "POST":
+                if not self._open_upload(c):
+                    return
+            c.state = "body"
+            data = rest
+        if c.state == "body":
+            if c.file is not None:
+                take = data[:c.need]
+                try:
+                    c.file.write(take)
+                except OSError:
+                    self._respond(c, 500, {"error": {"message": "受け取った更新を書けません（ディスクの空き）", "type": "internal"}})
+                    return
+                c.need -= len(take)
+            else:
+                c.body += data[:c.need - len(c.body)]
+            if (c.file is not None and c.need <= 0) or (c.file is None and len(c.body) >= c.need):
+                c.state = "wait"
+                self._handle(c)
+
+    def _authorized(self, c: Conn) -> bool:
+        if key_ok(self.cfg, c.headers.get("authorization")):
+            return True
+        if c.path.startswith("/control/") or c.path == "/diag":
+            audit(self.cfg, c.path, "denied", c.peer, reason="key")
+        self._respond(c, 401, {"error": {"message": "鍵が必要です", "type": "unauthorized"}}, {"WWW-Authenticate": "Bearer"})
+        return False
+
+    def _body_cap(self, c: Conn) -> int:
+        if c.path == "/control/update":
+            return int(self.cfg["remote_ops"]["max_package_mb"]) * 1024 * 1024
+        return BODY_MAX["/v1"] if c.path.startswith("/v1") else BODY_MAX["/control"]
+
+    def _respond(self, c: Conn, code: int, obj: dict, extra: dict | None = None) -> None:
+        body = json.dumps(obj, ensure_ascii=False).encode()
+        head = [f"HTTP/1.1 {code} {REASONS.get(code, 'OK')}", "Content-Type: application/json; charset=utf-8",
+                f"Content-Length: {len(body)}", "Connection: close", f"Server: controldeck-node/{VERSION}"]
+        head += [f"{k}: {v}" for k, v in (extra or {}).items()]
+        c.out += ("\r\n".join(head) + "\r\n\r\n").encode() + body
+        c.state, c.close_after = "done", True
+        self._set(c.sock, ("client", c), False, True)
+
+    def _busy_503(self, c: Conn) -> None:
+        body = busy_body(self.sup)
+        self._respond(c, 503, body, {"X-Node-Busy": body["error"]["code"] or "busy", "Retry-After": "30"})
+
+    def _close(self, c: Conn) -> None:
+        if c.up is not None:
+            self._drop(c.up)
+            c.up = None
+        if c.token:
+            self.sup.inflight.remove(c.token)
+            self.sup.waiting_for.pop(c.token, None)
+            c.token = 0
+        if c.op is not None:
+            self._end_op(c, kill=True)
+        if c.file is not None:
+            try:
+                c.file.close()
             except OSError:
                 pass
+            c.file = None
+        if c.sock is not None:
+            self._drop(c.sock)
+            c.sock = None
+        self.conns.discard(c)
 
-    return Handler
+    # ---- 道（決まった操作だけ）
+    def _handle(self, c: Conn) -> None:
+        sup, p, m = self.sup, c.path, c.method
+        if p == "/status" and m == "GET":
+            return self._respond(c, 200, sup.status())
+        if p == "/health" and m == "GET":
+            st = sup.status()
+            if st["busy"]:
+                return self._respond(c, 503, {"status": "busy", "busy": True, "reason": st["reason"], "game": st["game"]},
+                                     {"X-Node-Busy": st["reason"] or "busy"})
+            return self._respond(c, 200, {"status": "ok", "busy": False, "reason": None, "game": None})
+        if p in ("/control/disable", "/control/enable") and m == "POST":
+            sup.set_manual(p.endswith("disable"))
+            audit(self.cfg, p, "ok", c.peer)
+            return self._respond(c, 200, {"manual_disabled": sup.manual_disabled()})
+        if p == "/control/events" and m == "GET":
+            after = 0
+            for part in c.query.split("&"):
+                k, _, v = part.partition("=")
+                if k == "after" and v.isdigit():
+                    after = int(v)
+            return self._respond(c, 200, {"events": read_events(self.cfg, after), "version": VERSION})
+        if p == "/diag" and m == "GET":
+            return self._start_op(c, "diag", {"status": sup.status(), "rss_core_kb": rss_kb(),
+                                              "child_restarts": [{"at": t, "reason": r} for t, r in sup.child_restarts],
+                                              "child_paused_until": sup.child_paused_until,
+                                              "ops_running": self.ops_running, "threads": threading.active_count(),
+                                              "uptime_s": round(time.monotonic() - sup.boot_mono, 1), "lkg_marked": sup.lkg_marked})
+        if p == "/control/power" and m == "POST":
+            return self._power(c)
+        if p == "/control/update" and m == "POST":
+            return self._update(c)
+        if p == "/control/rollback" and m == "POST":
+            if not self.cfg["remote_ops"].get("update"):
+                return self._refuse(c, "rollback", "この機械では遠隔の更新を切っています")
+            return self._start_op(c, "rollback", {})
+        if p == "/control/logs" and m == "GET":
+            if not self.cfg["remote_ops"].get("logs"):
+                return self._refuse(c, "logs", "この機械では遠隔のログを切っています")
+            q = dict(part.partition("=")[::2] for part in c.query.split("&") if part)
+            return self._start_op(c, "logs", {"source": q.get("source", "agent"), "lines": q.get("lines", "200")})
+        if p.startswith("/control/models"):
+            return self._models(c)
+        if p == "/v1/models" and m == "GET":
+            return self._list_models(c)
+        if p.startswith("/v1/") or p == "/v1":
+            return self._proxy(c)
+        if p.startswith("/control/"):
+            audit(self.cfg, p, "denied", c.peer, reason="unknown_op")
+        self._respond(c, 404, {"error": {"message": "not found", "type": "not_found"}})
+
+    def _refuse(self, c: Conn, op: str, msg: str, code: int = 403, err: str = "disabled") -> None:
+        audit(self.cfg, op, "denied", c.peer, reason=err)
+        self._respond(c, code, {"error": {"message": msg, "type": "refused", "code": err}})
+
+    def _json_body(self, c: Conn) -> dict:
+        try:
+            data = json.loads(bytes(c.body) or b"{}")
+        except ValueError:
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _power(self, c: Conn) -> None:
+        sup, body = self.sup, self._json_body(c)
+        action, force = str(body.get("action") or ""), bool(body.get("force"))
+        if not self.cfg["remote_ops"].get("power"):
+            return self._refuse(c, "power", "この機械では遠隔の電源の操作を切っています")
+        if action not in ("suspend", "poweroff", "reboot"):
+            return self._refuse(c, "power", "action は suspend・poweroff・reboot のどれかです", 400, "bad_action")
+        reason = sup.busy()[1]
+        if reason == "streaming":       # 配信中は force でも断る（遠くで遊んでいる人の画面を切らない・SteamShine の止め方の予算は 135 秒）
+            return self._refuse(c, "power", "配信中（SteamShine）なので電源を操作しません。配信を終えてから", 409, "streaming")
+        if reason == "gaming" and not force:
+            return self._refuse(c, "power", "ゲーム中です（force で強行。Steam の抑止で断られることがあります）", 409, "gaming")
+        if sup.inflight.count() and not force:
+            return self._refuse(c, "power", f"推論が {sup.inflight.count()} 件走っています（force で中断して強行）", 409, "inference_running")
+        if sup.pending_power or sup.power_until > sup.clock():
+            return self._refuse(c, "power", "電源の操作を受け付け済みです", 409, "in_progress")
+        sup.power_until = sup.clock() + 120
+        sup.pending_power = action
+        sup.inflight.abort_all("power")
+        audit(self.cfg, "power", "accepted", c.peer, action=action, force=force)
+        emit(self.cfg, "power", action=action, force=force)
+        self._respond(c, 202, {"accepted": True, "action": action})
+
+    def _open_upload(self, c: Conn) -> bool:
+        if not self.cfg["remote_ops"].get("update"):
+            self._refuse(c, "update", "この機械では遠隔の更新を切っています")
+            return False
+        d = state_path(self.cfg, "incoming", str(time.time_ns()))
+        try:
+            os.makedirs(d, mode=0o700)
+            c.file = open(os.path.join(d, "package.tar.gz"), "wb")
+        except OSError:
+            self._respond(c, 500, {"error": {"message": "受け取りの場所を作れません", "type": "internal"}})
+            return False
+        return True
+
+    def _update(self, c: Conn) -> None:
+        path = c.file.name
+        try:
+            c.file.close()
+        except OSError:
+            pass
+        c.file = None
+        h = c.headers
+        self._start_op(c, "update", {"package": path, "manifest_b64": h.get("x-manifest", ""), "sig_b64": h.get("x-signature", ""),
+                                     "dev": h.get("x-dev") == "1", "allow_bad": h.get("x-allow-bad") == "1",
+                                     "busy": self.sup.busy()[1] or "", "inflight": self.sup.inflight.count()})
+
+    def _models(self, c: Conn) -> None:
+        if not self.cfg["remote_ops"].get("models"):
+            return self._refuse(c, "models", "この機械では遠隔のモデルの管理を切っています")
+        sub = c.path[len("/control/models"):].strip("/") or "list"
+        body = self._json_body(c)
+        if sub == "list" and c.method == "GET":
+            return self._start_op(c, "models_list", {"loaded": list(self.sup.loaded)})
+        if sub in ("add", "remove") and c.method == "POST":
+            return self._start_op(c, f"models_{sub}", {"args": body, "loaded": list(self.sup.loaded)})
+        if sub == "unload" and c.method == "POST":
+            try:
+                self.sup.http_get_post("/api/models/unload")
+                self.sup.loaded = ()
+            except OSError:
+                return self._respond(c, 503, {"error": {"message": "推論サーバが動いていません", "type": "node_busy", "code": "server_down"}})
+            audit(self.cfg, "models_unload", "ok", c.peer)
+            return self._respond(c, 200, {"ok": True})
+        if sub == "load" and c.method == "POST":
+            model = str(body.get("model") or "")
+            if model not in available_models(self.cfg):
+                return self._respond(c, 404, {"error": {"message": "置いていないモデルです", "type": "not_found"}})
+            busy, reason = self.sup.busy()
+            if busy:
+                return self._busy_503(c)
+            if not self.sup._preloading:
+                self.sup._preloading = True
+                threading.Thread(target=self.sup._preload, args=(model,), daemon=True).start()
+            audit(self.cfg, "models_load", "accepted", c.peer, model=model)
+            return self._respond(c, 202, {"accepted": True, "model": model})
+        audit(self.cfg, c.path, "denied", c.peer, reason="unknown_op")
+        self._respond(c, 404, {"error": {"message": "not found", "type": "not_found"}})
+
+    def _list_models(self, c: Conn) -> None:
+        """置いてある全部を返し、読み込み済みに loaded の印を付ける。busy のときは 503（ゲートウェイが外す）。"""
+        if self.sup.busy()[0]:
+            return self._busy_503(c)
+        loaded = set(self.sup.loaded)
+        data = [{"id": a, "object": "model", "owned_by": self.cfg["node_id"], "loaded": a in loaded,
+                 "ctx": m["ctx"], "parallel": m["parallel"]} for a, m in available_models(self.cfg).items()]
+        self._respond(c, 200, {"object": "list", "data": data})
+
+    # ---- 必要時起動の操作
+    def _start_op(self, c: Conn, op: str, payload: dict) -> None:
+        if self.ops_running >= OPS_MAX:
+            return self._respond(c, 429, {"error": {"message": "ほかの操作の処理中です", "type": "busy", "code": "ops_busy"}},
+                                 {"Retry-After": "5"})
+        try:
+            proc = start_op_process(self.cfg, op, {**payload, "peer": c.peer})
+        except OSError as exc:
+            return self._respond(c, 500, {"error": {"message": f"操作の処理を起こせません: {exc.__class__.__name__}", "type": "internal"}})
+        self.ops_running += 1
+        c.op, c.op_name, c.state = proc, op, "op"
+        c.op_deadline = time.monotonic() + (120 if op in ("update", "models_list") else 30)
+        os.set_blocking(proc.stdout.fileno(), False)
+        self.sel.register(proc.stdout, selectors.EVENT_READ, ("op", c))
+        self._set(c.sock, ("client", c), True, False)
+
+    def _op_event(self, c: Conn) -> None:
+        try:
+            chunk = os.read(c.op.stdout.fileno(), 65536)
+        except BlockingIOError:
+            return
+        except OSError:
+            chunk = b""
+        if chunk:
+            c.op_buf += chunk
+            if len(c.op_buf) > 2 * 1024 * 1024:
+                self._end_op(c, kill=True)
+                self._respond(c, 500, {"error": {"message": "操作の応答が大きすぎます", "type": "internal"}})
+            return
+        op = c.op_name
+        self._end_op(c)
+        try:
+            res = json.loads(bytes(c.op_buf) or b"{}")
+            code, body = int(res.get("code", 500)), res.get("body") or {}
+        except (ValueError, TypeError):
+            code, body = 500, {"error": {"message": "操作の処理が失敗しました", "type": "internal"}}
+        if code < 300 and res.get("reload_models"):
+            fresh = load_config(self.cfg["_config_path"])
+            self.cfg["models"] = fresh["models"]
+            self.sup.restart_swap = True
+        self._respond(c, code, body)
+        _ = op
+
+    def _end_op(self, c: Conn, kill: bool = False) -> None:
+        p = c.op
+        if p is None:
+            return
+        try:
+            self.sel.unregister(p.stdout)
+        except (KeyError, ValueError, OSError):
+            pass
+        if kill and p.poll() is None:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            p.stdout.close()
+        except OSError:
+            pass
+        try:
+            p.wait(timeout=5)
+        except Exception:  # noqa: BLE001
+            pass
+        c.op = None
+        self.ops_running = max(0, self.ops_running - 1)
+
+    # ---- 中継
+    def _proxy(self, c: Conn) -> None:
+        sup, cfg = self.sup, self.cfg
+        if sup.busy()[0]:
+            return self._busy_503(c)
+        model = None
+        if c.body:
+            try:
+                model = json.loads(bytes(c.body)).get("model")
+            except (ValueError, AttributeError):
+                model = None
+        held = sup.block_switch(model)
+        if held:   # 切り替えた直後は別のモデルへ替えない。ゲートウェイは別のノードへ回せる
+            body = {"error": {"message": "切り替えに時間がかかります（直前に別のモデルへ切り替えたばかり）", "type": "node_busy",
+                              "code": "busy_switching"}, "switch_cost": held}
+            return self._respond(c, 503, body, {"X-Node-Busy": "switching", "Retry-After": str(max(1, int(held["hold_until"] - sup.clock())))})
+        c.switching = bool(model) and model not in sup.loaded
+        try:
+            up = socket.create_connection(("127.0.0.1", cfg["swap"]["port"]), timeout=2)
+        except OSError:
+            return self._busy_503(c)   # 上流に届かない（止まった直後）。開始前なのでゲートウェイは次へ回せる
+        up.setblocking(False)
+        hdrs = [f"{c.method} {c.target} HTTP/1.0", f"Host: 127.0.0.1:{cfg['swap']['port']}", "Connection: close"]
+        hdrs += [f"{k}: {v}" for k, v in c.headers.items() if k not in HOP]
+        hdrs.append(f"Content-Length: {len(c.body)}")
+        c.up, c.up_out = up, ("\r\n".join(hdrs) + "\r\n\r\n").encode() + bytes(c.body)
+        c.body = bytearray()
+        c.token = sup.inflight.add(c)
+        if c.switching:
+            sup.waiting_for[c.token] = model
+        c.state = "proxy"
+        c.deadline = time.monotonic() + (cfg["swap"]["switch_wait"] if c.switching else cfg["upstream_timeout"])
+        self._set(up, ("up", c), True, True)
+        self._set(c.sock, ("client", c), True, False)
+
+    def _up_event(self, c: Conn, mask: int) -> None:
+        if c.up is None:
+            return
+        if mask & selectors.EVENT_WRITE and c.up_out:
+            try:
+                n = c.up.send(c.up_out)
+            except (BlockingIOError, InterruptedError):
+                n = 0
+            except OSError:
+                return self._up_failed(c)
+            c.up_out = c.up_out[n:]
+        if mask & selectors.EVENT_READ:
+            try:
+                data = c.up.recv(65536)
+            except (BlockingIOError, InterruptedError):
+                data = b"\0skip"
+            except OSError:
+                return self._up_failed(c)
+            if data == b"\0skip":
+                pass
+            elif not data:
+                return self._up_done(c)
+            else:
+                if not c.started:
+                    c.started = True
+                    self.sup.waiting_for.pop(c.token, None)
+                c.out += data
+                c.deadline = time.monotonic() + self.cfg["upstream_timeout"]
+                if len(c.out) > OUT_HIGH:
+                    c.paused = True
+        if c.up is not None:
+            self._set(c.up, ("up", c), not c.paused, bool(c.up_out))
+        if c.sock is not None:
+            self._set(c.sock, ("client", c), True, bool(c.out))
+
+    def _up_failed(self, c: Conn) -> None:
+        reason = self.sup.inflight.aborted(c.token)
+        if c.started:
+            return self._up_done(c, reason)
+        self._drop(c.up)
+        c.up = None
+        self.sup.inflight.remove(c.token)
+        self.sup.waiting_for.pop(c.token, None)
+        c.token = 0
+        if reason or self.sup.busy()[0]:
+            return self._busy_503(c)
+        self._respond(c, 502, {"error": {"message": "上流に届きません", "type": "bad_gateway"}})
+
+    def _up_done(self, c: Conn, reason: str | None = None) -> None:
+        if c.up is not None:
+            self._drop(c.up)
+            c.up = None
+        reason = reason or (self.sup.inflight.aborted(c.token) if c.token else None)
+        if c.token:
+            self.sup.inflight.remove(c.token)
+            self.sup.waiting_for.pop(c.token, None)
+            c.token = 0
+        if reason and c.started:
+            c.out += abort_event(reason)
+        c.state, c.close_after = "done", True
+        if c.sock is not None:
+            self._set(c.sock, ("client", c), False, True) if c.out else self._close(c)
+
+    def _housekeeping(self) -> None:
+        now = time.monotonic()
+        for c in list(self.conns):
+            if c.sock is None:
+                continue
+            if c.token and c.up is not None:
+                reason = self.sup.inflight.aborted(c.token)
+                if reason:                     # ゲーム・電源・手動で中断: 上流を切る
+                    if c.started:
+                        self._up_done(c, reason)
+                    else:
+                        self._drop(c.up)
+                        c.up = None
+                        self.sup.inflight.remove(c.token)
+                        self.sup.waiting_for.pop(c.token, None)
+                        c.token = 0
+                        self._busy_503(c)
+                    continue
+            if c.op is not None and now > c.op_deadline:
+                self._end_op(c, kill=True)
+                self._respond(c, 504, {"error": {"message": "操作の処理が時間内に終わりませんでした", "type": "timeout"}})
+                continue
+            if now > c.deadline:
+                if c.state == "proxy" and c.up is not None and not c.started:
+                    self._drop(c.up)
+                    c.up = None
+                    self.sup.inflight.remove(c.token)
+                    self.sup.waiting_for.pop(c.token, None)
+                    c.token = 0
+                    if c.switching:
+                        self._respond(c, 504, {"error": {"message": "モデルの切り替えが switch_wait を超えました", "type": "node_busy",
+                                                         "code": "busy_switching"}}, {"X-Node-Busy": "switching"})
+                    else:
+                        self._respond(c, 504, {"error": {"message": "上流の応答が時間内にありません", "type": "timeout"}})
+                elif c.state in ("hs", "head", "body", "done"):
+                    self._close(c)
+                elif c.state == "proxy":
+                    self._up_done(c)
 
 
-class Server(http.server.ThreadingHTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
+def abort_event(reason: str) -> bytes:
+    msg = {"gaming": "中断: ゲーム中のため推論を止めました", "streaming": "中断: 配信中のため推論を止めました",
+           "manual": "中断: 手動で使わない設定になりました", "power": "中断: 電源の操作のため止めました"}.get(reason, "中断")
+    ev = {"error": {"message": msg, "type": "node_busy", "code": reason}}
+    return ("data: " + json.dumps(ev, ensure_ascii=False) + "\n\n").encode()
 
 
-def ensure_cert(state_dir: Path, hosts: list[str]) -> tuple[Path, Path]:
+def rss_kb(pid: int | str = "self") -> int | None:
+    try:
+        with open(f"/proc/{pid}/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def ensure_cert(state_dir, hosts: list[str]):
     """自己署名の証明書を初回に作る（openssl の CLI。SteamOS に入っている）。鍵は 0600。"""
-    cert, key = state_dir / "node.crt", state_dir / "node.key"
-    if cert.exists() and key.exists():
+    import subprocess
+
+    state_dir = os.path.expanduser(str(state_dir))
+    cert, key = os.path.join(state_dir, "node.crt"), os.path.join(state_dir, "node.key")
+    if os.path.exists(cert) and os.path.exists(key):
         return cert, key
-    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.makedirs(state_dir, mode=0o700, exist_ok=True)
     san = ",".join(f"IP:{h}" if h.replace(".", "").isdigit() else f"DNS:{h}" for h in hosts)
     subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
-                    "-keyout", str(key), "-out", str(cert), "-days", "3650", "-subj", "/CN=controldeck-node",
+                    "-keyout", key, "-out", cert, "-days", "3650", "-subj", "/CN=controldeck-node",
                     "-addext", f"subjectAltName={san}"], check=True, capture_output=True)
     os.chmod(key, 0o600)
     return cert, key
 
 
-def cert_fingerprint(cert: Path) -> str:
+def cert_fingerprint(cert) -> str:
+    import subprocess
+
     out = subprocess.run(["openssl", "x509", "-in", str(cert), "-noout", "-fingerprint", "-sha256"],
                          check=True, capture_output=True, text=True).stdout
     return out.strip().split("=", 1)[1]
 
 
-def build_server(cfg: dict, sup: Supervisor) -> Server:
-    httpd = Server((cfg["listen_host"], cfg["listen_port"]), make_handler(sup, cfg))
+def build_server(cfg: dict, sup: Supervisor) -> AgentServer:
+    lsock = socket.create_server((cfg["listen_host"], cfg["listen_port"]), backlog=64, reuse_port=False)
+    ctx = None
     if cfg["tls"] == "self-signed":
-        cert, key = ensure_cert(Path(cfg["state_dir"]).expanduser(),
-                                cfg.get("cert_hosts", ["127.0.0.1", "localhost", socket.gethostname()]))
+        import ssl
+
+        cert, key = ensure_cert(cfg["state_dir"], cfg.get("cert_hosts", ["127.0.0.1", "localhost", socket.gethostname()]))
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-        ctx.load_cert_chain(str(cert), str(key))
-        httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
-    return httpd
+        ctx.load_cert_chain(cert, key)
+    return AgentServer(cfg, sup, lsock, ctx)
 
 
-def cmd_genkey(config_path: Path) -> None:
+def cmd_genkey(config_path: str) -> None:
+    import hashlib
+    import secrets
+
     key = "cdn-" + secrets.token_urlsafe(32)
-    cfg = json.loads(config_path.read_text()) if config_path.exists() else {}
+    cfg = {}
+    if os.path.exists(config_path):
+        with open(config_path, encoding="utf-8") as f:
+            cfg = json.load(f)
     cfg["api_key_sha256"] = hashlib.sha256(key.encode()).hexdigest()
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    config_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2))
+    os.makedirs(os.path.dirname(config_path), exist_ok=True)
+    with open(config_path, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
     os.chmod(config_path, 0o600)
     print(key)  # 1 度だけ表示する。保存されるのは sha256 だけ
 
 
-def cmd_run(config_path: Path) -> int:
+def import_startup_records(cfg: dict) -> None:
+    """guard.sh・install.sh が残した記録（ループの戻し・更新の結果・前の回の異常終了）を出来事へ移す。"""
+    sd = os.path.expanduser(cfg["state_dir"])
+    for name in ("recovery.json", "update.json"):
+        p = os.path.join(sd, name)
+        try:
+            with open(p, encoding="utf-8") as f:
+                rec = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if isinstance(rec, dict) and rec.get("event") and not rec.get("reported"):
+            emit(cfg, str(rec["event"])[:40], **{k: v for k, v in rec.items() if k in ("from", "to", "crashes", "reason", "version")})
+            rec["reported"] = True
+            try:
+                with open(p + ".tmp", "w", encoding="utf-8") as f:
+                    json.dump(rec, f)
+                os.replace(p + ".tmp", p)
+            except OSError:
+                pass
+    crashed = os.path.exists(os.path.join(sd, "run", "last-crash"))
+    emit(cfg, "agent_start", abnormal=crashed)
+    if crashed:
+        try:
+            os.unlink(os.path.join(sd, "run", "last-crash"))
+        except OSError:
+            pass
+
+
+def cmd_run(config_path: str) -> int:
     cfg = load_config(config_path)
     problems = validate_config(cfg)
     if problems:
@@ -639,40 +1581,79 @@ def cmd_run(config_path: Path) -> int:
         return 2
     sup = Supervisor(cfg)
     httpd = build_server(cfg, sup)
+    sd = os.path.expanduser(cfg["state_dir"])
+    trim_jsonl(os.path.join(sd, "events.jsonl"))
+    trim_jsonl(os.path.join(sd, "audit.jsonl"), 1000)
+    import_startup_records(cfg)
+    try:
+        with open(os.path.join(sd, "agent.json.tmp"), "w") as f:
+            json.dump({"version": VERSION, "pid": os.getpid(), "started": time.time()}, f)
+        os.replace(os.path.join(sd, "agent.json.tmp"), os.path.join(sd, "agent.json"))
+    except OSError:
+        pass
     stop = threading.Event()
+    wd_usec = int(os.environ.get("WATCHDOG_USEC") or 0)
+    wd_every = wd_usec / 3e6 if wd_usec else 0.0
 
     def watcher():
+        last_ping = 0.0
         while not stop.is_set():
             try:
                 sup.tick()
-            except Exception as exc:  # 見張りは落とさない
-                sup.last_error = f"見張りの例外: {exc!r}"
-            stop.wait(cfg["poll_interval"])
+            except Exception as exc:  # noqa: BLE001 - 見張りは落とさない
+                sup.last_error = f"見張りの例外: {exc!r}"[:200]
+            now = time.monotonic()
+            # 輪と見張りの両方が回っているときだけ ping（どちらかが固まれば systemd が止めて起こし直す）
+            if wd_every and now - last_ping >= wd_every and now - sup.loop_beat < 20 and now - sup.tick_beat < 20:
+                sd_notify("WATCHDOG=1")
+                last_ping = now
+            stop.wait(min(cfg["poll_interval"], wd_every or cfg["poll_interval"]))
 
-    threading.Thread(target=watcher, daemon=True).start()
+    gc.collect()
+    gc.freeze()      # 起動で作った物を以後の世代の見回りから外す（常駐の手間を減らす。閾値は既定のまま＝ため込まない）
+    threading.Thread(target=watcher, daemon=True, name="watcher").start()
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=httpd.shutdown, daemon=True).start())
+    sd_notify("READY=1")
+    clean = False
     try:
         httpd.serve_forever()
+        clean = True
     except KeyboardInterrupt:
-        pass
+        clean = True
     finally:
+        sd_notify("STOPPING=1")
         stop.set()
         sup.inflight.abort_all("shutdown")
         sup._stop()
+        if clean:   # 異常でない終わりの印（guard.sh は印が残っていれば「異常で止まった」と数える）
+            try:
+                os.unlink(os.path.join(sd, "run", "running"))
+            except OSError:
+                pass
+            emit(cfg, "agent_stop")
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="ControlDeck ノードの代理")
-    ap.add_argument("command", choices=["run", "genkey", "fingerprint"])
-    ap.add_argument("--config", default="~/.config/controldeck-node/config.json")
-    a = ap.parse_args(argv)
-    path = Path(a.config).expanduser()
-    if a.command == "genkey":
+    args = list(sys.argv[1:] if argv is None else argv)
+    config = "~/.config/controldeck-node/config.json"
+    if "--config" in args:
+        i = args.index("--config")
+        config = args[i + 1] if i + 1 < len(args) else config
+        del args[i:i + 2]
+    command = args[0] if args else ""
+    if command not in ("run", "genkey", "fingerprint", "version"):
+        print("使い方: nodeagent.py run|genkey|fingerprint|version [--config <path>]", file=sys.stderr)
+        return 2
+    path = os.path.expanduser(config)
+    if command == "version":
+        print(VERSION)
+        return 0
+    if command == "genkey":
         cmd_genkey(path)
         return 0
-    if a.command == "fingerprint":
-        print(cert_fingerprint(Path(load_config(path)["state_dir"]).expanduser() / "node.crt"))
+    if command == "fingerprint":
+        print(cert_fingerprint(os.path.join(os.path.expanduser(load_config(path)["state_dir"]), "node.crt")))
         return 0
     return cmd_run(path)
 

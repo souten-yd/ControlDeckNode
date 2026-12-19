@@ -14,9 +14,6 @@ from __future__ import annotations
 
 import os
 import re
-import subprocess
-from dataclasses import dataclass, field
-from pathlib import Path
 
 # Steam の道具の AppId（ゲームではない）。ずれたら設定の ignore_app_ids で足す。
 # 228980 Steamworks Common Redistributables / 1070560 Linux Runtime 1.0 (scout) / 1391110 (soldier) / 1628350 (sniper)
@@ -32,20 +29,28 @@ DEFAULT_FDINFO_EXCLUDE = frozenset({
 })
 
 
-@dataclass(frozen=True)
+def _read(path: str, binary: bool = False):
+    """小さなファイルを読む（pathlib・dataclasses を読み込まない。芯の常駐のメモリを増やさない）。"""
+    with open(path, "rb" if binary else "r", **({} if binary else {"errors": "replace"})) as f:
+        return f.read()
+
+
 class Proc:
-    pid: int
-    comm: str
-    argv: tuple[str, ...]
-    state: str = "S"
+    __slots__ = ("pid", "comm", "argv", "state", "ppid")
+
+    def __init__(self, pid: int, comm: str, argv: tuple, state: str = "S", ppid: int = 0) -> None:
+        self.pid, self.comm, self.argv, self.state, self.ppid = pid, comm, tuple(argv), state, ppid
 
 
-@dataclass(frozen=True)
 class Game:
-    app_id: str            # Steam の AppId（Steam 以外は "extra:<番号>"・"gpu:<comm>"）
-    source: str            # reaper / extra_pattern / fdinfo
-    pids: tuple[int, ...] = ()
-    name: str | None = None
+    __slots__ = ("app_id", "source", "pids", "name")
+
+    def __init__(self, app_id: str, source: str, pids: tuple = (), name: str | None = None) -> None:
+        # app_id: Steam の AppId（Steam 以外は "extra:<番号>"・"gpu:<comm>"・"steamshine"）。source: reaper / extra_pattern / fdinfo / steamshine
+        self.app_id, self.source, self.pids, self.name = app_id, source, tuple(pids), name
+
+    def __eq__(self, other) -> bool:
+        return isinstance(other, Game) and self.as_dict() == other.as_dict()
 
     def as_dict(self) -> dict:
         return {"app_id": self.app_id, "name": self.name, "source": self.source, "pids": list(self.pids)}
@@ -53,27 +58,29 @@ class Game:
 
 def scan_processes(proc_root: str | os.PathLike = "/proc") -> list[Proc]:
     out: list[Proc] = []
-    root = Path(proc_root)
+    root = os.fspath(proc_root)
     try:
-        entries = list(root.iterdir())
+        entries = os.listdir(root)
     except OSError:
         return out
-    for entry in entries:
-        if not entry.name.isdigit():
+    for name in entries:
+        if not name.isdigit():
             continue
+        entry = os.path.join(root, name)
         try:
-            raw = (entry / "cmdline").read_bytes()
-            comm = (entry / "comm").read_text(errors="replace").strip()
-            state = "S"
+            raw = _read(os.path.join(entry, "cmdline"), True)
+            comm = _read(os.path.join(entry, "comm")).strip()
+            state, ppid = "S", 0
             try:
-                stat = (entry / "stat").read_text(errors="replace")
-                state = stat.rsplit(")", 1)[1].split()[0]
+                stat = _read(os.path.join(entry, "stat")).rsplit(")", 1)[1].split()
+                state = stat[0]
+                ppid = int(stat[1]) if len(stat) > 1 and stat[1].isdigit() else 0
             except (OSError, IndexError):
                 pass
         except OSError:
             continue  # 読む間に消えた・権限なし
         argv = tuple(a for a in raw.decode("utf-8", "replace").split("\0") if a != "")
-        out.append(Proc(int(entry.name), comm, argv, state))
+        out.append(Proc(int(name), comm, argv, state, ppid))
     return out
 
 
@@ -102,20 +109,20 @@ def fdinfo_gpu_users(proc_root: str | os.PathLike, min_vram_mb: int, exclude: fr
     """DRM の fdinfo（drm-driver / drm-client-id / drm-memory-vram）で VRAM を min_vram_mb 以上持つプロセス。comm → pid。
     同じ drm-client-id は 1 回だけ数える（同じ fd の複製）。"""
     found: dict[str, list[int]] = {}
-    root = Path(proc_root)
+    root = os.fspath(proc_root)
     for p in procs:
         if p.comm in exclude or p.state == "Z":
             continue
-        fdinfo = root / str(p.pid) / "fdinfo"
+        fdinfo = os.path.join(root, str(p.pid), "fdinfo")
         total_kib = 0
         seen: set[str] = set()
         try:
-            names = list(fdinfo.iterdir())
+            names = os.listdir(fdinfo)
         except OSError:
             continue
         for fd in names:
             try:
-                text = fd.read_text(errors="replace")
+                text = _read(os.path.join(fdinfo, fd))
             except OSError:
                 continue
             if "drm-driver:" not in text:
@@ -138,9 +145,9 @@ def steam_app_name(app_id: str, library_dirs: list[str]) -> str | None:
     if not app_id.isdigit():
         return None
     for d in library_dirs:
-        manifest = Path(os.path.expanduser(d)) / f"appmanifest_{app_id}.acf"
+        manifest = os.path.join(os.path.expanduser(d), f"appmanifest_{app_id}.acf")
         try:
-            text = manifest.read_text(errors="replace")
+            text = _read(manifest)
         except OSError:
             continue
         m = re.search(r'"name"\s+"([^"]*)"', text)
@@ -149,9 +156,9 @@ def steam_app_name(app_id: str, library_dirs: list[str]) -> str | None:
     return None
 
 
-def detect_game(cfg: dict, proc_root: str | os.PathLike = "/proc") -> Game | None:
-    """ゲーム中なら Game、そうでなければ None。cfg は設定の "game" 節。"""
-    procs = scan_processes(proc_root)
+def detect_game(cfg: dict, proc_root: str | os.PathLike = "/proc", procs: list[Proc] | None = None) -> Game | None:
+    """ゲーム中なら Game、そうでなければ None。cfg は設定の "game" 節。procs は走査済みの表（同じ回の配信の判定と共有して /proc を 1 回だけ読む）。"""
+    procs = scan_processes(proc_root) if procs is None else procs
     ignore = DEFAULT_IGNORE_APP_IDS | frozenset(str(x) for x in cfg.get("ignore_app_ids", []))
     games = reaper_games(procs, ignore)
     if games:
@@ -173,22 +180,57 @@ def detect_game(cfg: dict, proc_root: str | os.PathLike = "/proc") -> Game | Non
     return None
 
 
+# ---------------------------------------------------------------- 配信中（SteamShine）の判断
+# SteamShine（souten-yd/SteamShine。Sunshine をもとにした SteamOS 向けの配信のホスト）が配信の仮想ディスプレイとして起こす
+# headless の gamescope（steamshine の子孫）がいれば「配信中」。Game Mode の gamescope（steamshine の子孫でない）は数えない。
+# 補い: SteamShine が動いているときだけ、鍵なしの GET http://127.0.0.1:47989/serverinfo の root.state が SUNSHINE_SERVER_BUSY
+# （SteamShine から起こしたアプリが動いている）なら配信中（nodeagent が 10 秒に 1 回だけ読む）。
+def _is_steamshine(p: Proc) -> bool:
+    return p.comm == "steamshine" or (bool(p.argv) and os.path.basename(p.argv[0]) == "steamshine")
+
+
+def steamshine_running(procs: list[Proc]) -> bool:
+    return any(_is_steamshine(p) and p.state != "Z" for p in procs)
+
+
+def detect_streaming(procs: list[Proc]) -> Game | None:
+    """SteamShine の配信用の headless gamescope（steamshine の子孫）がいれば Game（source=steamshine）。"""
+    by_pid = {p.pid: p for p in procs}
+    for p in procs:
+        if p.state == "Z" or not p.comm.startswith("gamescope") or "headless" not in p.argv:
+            continue
+        cur, seen = p.ppid, 0
+        while cur > 1 and seen < 32:          # 親をたどる（steamshine の子孫か）
+            parent = by_pid.get(cur)
+            if parent is None:
+                break
+            if _is_steamshine(parent):
+                return Game("steamshine", "steamshine", (p.pid,), "配信中（SteamShine）")
+            cur, seen = parent.ppid, seen + 1
+    return None
+
+
+def serverinfo_busy(body: bytes) -> bool:
+    """SteamShine（Sunshine）の /serverinfo の XML の state が BUSY か（XML の読み込みは使わず文字で見る。軽い）。"""
+    return b"<state>SUNSHINE_SERVER_BUSY</state>" in body
+
+
 # ---------------------------------------------------------------- GPU の使用（/status 用）
-@dataclass
 class GpuInfo:
-    vendor: str | None = None
-    busy_percent: int | None = None
-    vram_used_mb: int | None = None
-    vram_total_mb: int | None = None
+    __slots__ = ("vendor", "busy_percent", "vram_used_mb", "vram_total_mb")
+
+    def __init__(self, vendor: str | None = None, busy_percent: int | None = None, vram_used_mb: int | None = None,
+                 vram_total_mb: int | None = None) -> None:
+        self.vendor, self.busy_percent, self.vram_used_mb, self.vram_total_mb = vendor, busy_percent, vram_used_mb, vram_total_mb
 
     def as_dict(self) -> dict:
         return {"vendor": self.vendor, "busy_percent": self.busy_percent,
                 "vram_used_mb": self.vram_used_mb, "vram_total_mb": self.vram_total_mb}
 
 
-def _read_int(path: Path) -> int | None:
+def _read_int(path: str) -> int | None:
     try:
-        return int(path.read_text().strip())
+        return int(_read(path).strip())
     except (OSError, ValueError):
         return None
 
@@ -196,24 +238,31 @@ def _read_int(path: Path) -> int | None:
 def read_gpu(sys_root: str | os.PathLike = "/sys", vendor: str = "auto", runner=None) -> GpuInfo:
     """AMD は /sys/class/drm/card*/device/{gpu_busy_percent,mem_info_vram_used,mem_info_vram_total}、NVIDIA は nvidia-smi。"""
     if vendor in ("auto", "amd"):
-        for card in sorted((Path(sys_root) / "class" / "drm").glob("card[0-9]*")):
-            dev = card / "device"
+        drm = os.path.join(os.fspath(sys_root), "class", "drm")
+        try:
+            cards = sorted(c for c in os.listdir(drm) if c.startswith("card") and c[4:].isdigit())
+        except OSError:
+            cards = []
+        for card in cards:
+            dev = os.path.join(drm, card, "device")
             try:
-                if (dev / "vendor").read_text().strip().lower() != "0x1002":
+                if _read(os.path.join(dev, "vendor")).strip().lower() != "0x1002":
                     continue
             except OSError:
                 continue
-            used, total = _read_int(dev / "mem_info_vram_used"), _read_int(dev / "mem_info_vram_total")
-            return GpuInfo("amd", _read_int(dev / "gpu_busy_percent"),
+            used, total = _read_int(os.path.join(dev, "mem_info_vram_used")), _read_int(os.path.join(dev, "mem_info_vram_total"))
+            return GpuInfo("amd", _read_int(os.path.join(dev, "gpu_busy_percent")),
                            None if used is None else used // (1024 * 1024),
                            None if total is None else total // (1024 * 1024))
     if vendor in ("auto", "nvidia"):
+        import subprocess   # NVIDIA のときだけ（AMD の SteamOS では読み込まない。常駐のメモリを増やさない）
+
         run = runner or (lambda cmd: subprocess.run(cmd, capture_output=True, text=True, timeout=3).stdout)
         try:
             out = run(["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"])
             first = out.strip().splitlines()[0]
             busy, used, total = (int(x.strip()) for x in first.split(","))
             return GpuInfo("nvidia", busy, used, total)
-        except (OSError, subprocess.SubprocessError, IndexError, ValueError):
+        except (OSError, IndexError, ValueError, Exception):  # noqa: BLE001 - 読めなければ N/A
             pass
     return GpuInfo()

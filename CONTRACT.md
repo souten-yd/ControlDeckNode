@@ -1,0 +1,98 @@
+# ControlDeck とノードの代理（node-agent）の約束
+
+この文書が約束の正本。ControlDeck 側（`backend/app/models_mgmt/nodes.py`・`node_ops.py`・`node_board.py`）と代理（`nodeagent.py`・`agentops.py`・`guard.sh`・`install.sh`）は、ここに書いた形だけで話す。
+形を変えるときは、この文書・見本（`tests/contract_examples.json`、ControlDeck 側の写しは `backend/tests/fixtures/node_agent_contract.json`）・両側の試験を同じ PR で直す。
+見本の 2 つの写しは同じ中身に保つ（同じリポジトリにある間は ControlDeck の `test_node_contract_examples_match_agent_copy` が突き合わせる）。
+
+根拠: 2026-12-03 利用者「steamOS を積んだ推論 PC を API 化」、2026-12-19 利用者「メインサーバーと事前に接続済みの場合は、WOL や、電源操作、terminal からの API サーバアプリの開発や更新などの自動化や、メインサーバーからの操作もできるようにして」「異常状態を上位サーバーへ通知する」「診断機能を備える」。
+
+## 1. つなぎ方（ペア）
+- 口は 1 つ（既定 `8791`。SteamShine の口 47984・47989〜47991・47998〜48000・48010 と mDNS 5353 は使わない。SteamShine の `port` を変えていればその基準からずらした口）。
+- 通信は **TLS（自己署名。ControlDeck は証明書の sha256 を固定＝ピン留め）** か、WireGuard・Tailscale の中の http（代理の設定 `trusted_tunnel: true`）か loopback だけ。
+- 鍵は `Authorization: Bearer <鍵>`。代理は sha256 だけ保存し（`api_key_sha256`）、鍵の値をログ・応答に出さない。鍵が無い・違うは **401**。
+- **ペア済み** = ControlDeck の登録に鍵があり、https なら証明書の sha256 を固定している（http は Tailscale・WireGuard・loopback）。遠隔の操作（4 節）はペア済みのノードだけ（ControlDeck の `node_ops.paired`）。RunPod などの外部の GPU は対象外。
+- 鍵の回し替え: 代理で `nodeagent.py genkey` → 新しい鍵を ControlDeck の登録へ（宛先・鍵を変えると手元の昇格は取り消され、もう一度の明示が要る）。証明書の回し替え: 代理の `node.crt`・`node.key` を消して起こし直す → 新しい sha256 を登録へ。期限は `/diag` の `cert.not_after`。
+
+## 2. 状態の口（芯が答える。常に動く）
+| 道 | 応答 |
+|---|---|
+| `GET /health` | 使えるとき 200 `{"status":"ok","busy":false}`。busy のとき 503 `{"status":"busy","busy":true,"reason":...,"game":...}`＋`X-Node-Busy: <reason>` |
+| `GET /status` | 下の形（`schema: "controldeck-node/1"`） |
+| `GET /v1/models` | 置いてある全部（`loaded` の印つき）。busy のときは 503 |
+| `* /v1/*` | 手元の llama-swap へ中継。busy のとき 503 `{"error":{"type":"node_busy","code":<reason>},"status":{...}}`＋`X-Node-Busy`。切り替え直後の別のモデルは 503 `busy_switching`。ストリームの途中で止めたときは `data: {"error":{"type":"node_busy","code":<reason>}}` を流して閉じる |
+| `GET /control/events?after=<ts>` | 出来事（3 節）。`{"events":[...],"version":...}`。最大 100 件 |
+| `POST /control/disable`・`/control/enable` | 手動の「使わない」 |
+
+`/status` の形:
+```json
+{"schema":"controldeck-node/1",
+ "node":{"id":"steamos-pc","kind":"steamos-vulkan","agent_version":"0.2.0"},
+ "busy":false, "reason":null, "since":null, "resume_at":null, "game":null, "manual_disabled":false,
+ "gpu":{"vendor":"amd","busy_percent":3,"vram_used_mb":9000,"vram_total_mb":16384},
+ "server":{"state":"running","pid":4242,"loaded":["qwen-14b"],"available":["qwen-14b","gemma-12b"],
+           "slots":{"total":2,"in_use":0},"last_error":null},
+ "switching":null, "switch_cost":{"seconds":60,"hold_seconds":300,"hold_until":null},
+ "inflight":0, "ops":["diag","events","power","update","rollback","logs","models"], "time":1700000000.0}
+```
+`reason` は `gaming`（Steam の reaper SteamLaunch）・`streaming`（SteamShine の配信）・`power`（電源の操作中）・`manual`・`loading`・`server_down`。
+ControlDeck は busy のノードへ振らず、開始前の 503（`X-Node-Busy`）は次の候補へ回し、ストリーム中の `node_busy` は再送しない。
+
+## 3. 出来事（`/control/events`）
+1 件 = `{"ts": <ナノ秒・一意で増える>, "at": "YYYY-MM-DDTHH:MM:SS", "kind": <種類>, "version": <代理の版>, ...詳細}`。
+代理のディスク（`~/.local/share/controldeck-node/events.jsonl`。起動のたびに末尾 300 件へ詰める）に残り、ControlDeck が健康確認のたび（30 秒）に `after=<前回の最大の ts>` で拾う
+（ControlDeck → 代理の向きだけ。代理は ControlDeck の宛先も鍵も持たない。ControlDeck が止まっていても後で拾える）。
+
+| kind | 意味 | ControlDeck の扱い |
+|---|---|---|
+| `game_start`・`game_end`・`streaming_start`・`streaming_end` | ゲーム・配信の始まりと終わり（`app_id`・`name`） | 掲示板 |
+| `agent_start`（`abnormal`）・`agent_stop` | 代理の起動（前の回が異常で止まったら `abnormal: true`）・正常な停止 | 掲示板。abnormal は通知 |
+| `child_restart`（`reason`）・`child_giveup`（`restarts`） | 推論の子だけを起こし直した・繰り返すので一定時間あきらめた | 掲示板。giveup は通知 |
+| `memory_low`（`available_mb`） | 空きメモリが少ないのでモデルを外した | 掲示板・通知 |
+| `loop_rollback`（`from`・`to`・`crashes`・`reason`）・`loop_no_lkg`・`start_limit` | 再起動のループで最後に正常だった版へ戻した・戻す版が無い・起動の上限で止まった（guard.sh が書く） | 掲示板・通知 |
+| `update_ok`・`update_rolled_back`・`update_failed`（`version`・`from`・`reason`） | 更新の結果（install.sh apply が書き、次の起動で代理が拾う） | 掲示板。戻し・失敗は通知 |
+| `lkg`（`lkg`） | 最後に正常だった版の印を付けた | 掲示板 |
+| `power`（`action`・`force`）・`power_failed`（`action`・`detail`） | 電源の操作を受けた・断られた（polkit・Steam の抑止など） | 掲示板。failed は通知 |
+| `model_added`・`model_removed`（`model`） | モデルの登録・消去 | 掲示板 |
+
+通知の種類は ControlDeck の `node_alert`（管理者・同じ種類は 10 分に 1 回）。掲示板へは ControlDeck が代わりに `kind=machine` の状態の札として書く（`node_board.py`。本文は事象の名前・ノードの名前と id・版・短い理由の符号だけ。代理は板の鍵を持たない）。
+
+## 4. 遠隔の操作（ペア済みだけ・決まった操作だけ・両側の監査）
+任意のシェル・任意のコマンドを動かす口は無い。知らない `/control/*` は 404 で代理の監査（`audit.jsonl`）に `denied` が残る。
+重い操作は代理の芯でなく、そのときだけ起こす別のプロセス（`agentops.py`）が行う（同時に 2 本まで。超えると 429 `ops_busy`）。
+
+| 道 | 本文 | 応答 | 断り（`error.code`） |
+|---|---|---|---|
+| `POST /control/power` | `{"action":"suspend"\|"poweroff"\|"reboot","force":false}` | 202 `{"accepted":true,"action":...}`。芯が推論を止め・モデルを外してから `systemctl <action>`（利用者の権限・sudo なし） | 400 `bad_action`・403 `disabled`・409 `gaming`（force で強行）・`streaming`（force でも断る）・`inference_running`（force で中断）・`in_progress` |
+| `POST /control/update` | 本文 = パッケージの tar.gz のバイト。ヘッダ `X-Manifest`（manifest.json の base64）・`X-Signature`（署名の base64）・開発用は `X-Dev: 1`・悪い版を入れ直すときだけ `X-Allow-Bad: 1` | 202 `{"accepted":true,"version":...,"dev":...,"unit":...,"sha256":...}`。代理の外（systemd-run）で `install.sh apply` が入れ替え、起きなければ前の版へ戻す。結果は出来事の `update_*` | 400 `bad_signature`・`manifest_mismatch`・`bad_package`・`no_manifest`・`not_dev_version`・`bad_path`・403 `dev_not_allowed`・`disabled`・409 `bad_version`・`inference_running`・`steamshine_updating`・413（大きさの上限 `max_package_mb`） |
+| `POST /control/rollback` | なし | 202 `{"accepted":true,"to":...}` | 409 `no_previous` |
+| `GET /control/logs?source=agent\|server\|audit\|events\|starts&lines=N` | — | 200 `{"source":...,"lines":[...]}`（N は 1〜500。鍵らしい値は伏せる） | 400 `bad_source` |
+| `GET /diag` | — | 200 診断（5 節） | — |
+| `GET /control/models` | — | 200 `{"models":[{"id","file","size_mb","quant","ctx","parallel","ngl","loaded","source","fits_vram"}],"disk":{...},"vram_total_mb":...}` | — |
+| `POST /control/models/add` | `{"alias","file","ctx"?,"parallel"?,"ngl"?}`（file は models_dir の中の *.gguf だけ） | 200。llama-swap を起こし直して読み直させる | 400 `bad_alias`・`bad_file` |
+| `POST /control/models/remove` | `{"alias","delete_file":false}`（消すのは models_dir の中の普通のファイルだけ） | 200 | 404 `not_found`・409 `loaded`・400 `outside` |
+| `POST /control/models/load` | `{"model"}` | 202（読み込みは裏で） | 404・503 busy |
+| `POST /control/models/unload` | なし | 200（全部外す） | 503 `server_down` |
+
+更新の署名: manifest は `{"name":"controldeck-node-agent","version","sha256","size"}` を並べ替えた 1 行の JSON。署名は manifest のバイト列への Ed25519（base64）。
+代理は**いま入っている版の install.sh に固定した公開鍵**（`PUBLIC_KEY_B64`）で確かめる（送られてきた鍵は使わない）。
+開発用（署名なし）は、版に `dev` を含み、代理の設定 `remote_ops.allow_dev_unsigned: true` の機械だけ（既定は切）。
+
+## 5. 診断（`GET /diag`。`schema: "controldeck-node-diag/1"`）
+`version`・`current`・`previous`・`lkg`（最後に正常だった版）・`bad_versions`（ループで戻した版）・
+`restarts`（`starts_24h`・`crashes_24h`・`recent`・`child`〔子の起こし直しの時刻と理由〕・`child_paused_until`）・`child`（`/status` の server）・
+`gpu`（`/status` の gpu＋`temp_c`）・`disk`（ホーム・models_dir・状態の空き）・`memory`（`available_mb`・`total_mb`・`unit`〔cgroup の current・high・max〕・`core_rss_kb`・`ops_rss_kb`）・
+`parts`（起きている部品と RSS: `core`〔常に〕・`ops`〔診断の処理〕・`llama-swap`・`llama-server`〔モデルごと〕）・
+`gaming`・`busy`・`reason`・`game`・`errors`（`last_error`・`recent`〔最近の異常の出来事〕・`update`〔最後の更新の記録〕）・
+`clock`（`time`・`ntp_synced`。ControlDeck は自分の時刻と比べられる）・`cert`（`not_after`）・`uptime_s`・`threads`・`ops_running`・`warnings`（`--mlock`・`--no-mmap`・`ttl=0`・SteamShine の口との重なり）・`ops`。
+
+## 6. 自己回復（代理の中で閉じる。ControlDeck は出来事で知るだけ）
+- systemd --user の unit（`controldeck-node.service`）: `Type=notify`・`WatchdogSec=60`（芯の輪と見張りの両方が回っているときだけ `WATCHDOG=1`）・`Restart=on-failure`・
+  `StartLimitIntervalSec=600`・`StartLimitBurst=5`・`OnFailure=controldeck-node-recover.service`・`MemoryHigh=64M`・`MemoryMax=128M`・`ExecStartPre=guard.sh pre`。
+- ループ: いまの版が 10 分に 3 回、異常で止まったら（`run/running` の印が残ったまま次の起動）、guard.sh が最後に正常だった版（芯が 300 秒健康に回った版）へ、設定の控え（`lkg-config.json`）ごと戻し、
+  戻した版を `bad-versions` に書く（自動では入れ直さない）。guard.sh は版のフォルダの外（`~/controldeck-node/guard.sh`）にあり、壊れた版のコードを読まない。
+- 推論の子（llama-swap・llama-server）は自分の scope（`controldeck-node-swap-*`）に置く（代理の MemoryMax が推論に効かない）。応答なし・落ちた・メモリが枯れたら子だけ起こし直す。10 分に 3 回を超えたら 10 分あきらめる。
+
+## 7. 変えない約束
+- 代理は標準ライブラリだけ（SteamOS の python3）。root で動かさない。OS の領域（/usr・/etc）を書き換えない。入れる先は $HOME の下だけ。
+- 代理はメインサーバーの宛先・鍵・掲示板の鍵を持たない（向きは ControlDeck → 代理だけ）。
+- 守る資料の扱い（trust=home_lan）は ControlDeck の判定（`nodes.effective_trust`）が決める。代理は資料の区分を知らない。

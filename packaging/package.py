@@ -29,7 +29,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]          # node-agent/
 NAME = "controldeck-node-agent"
 DEFAULT_KEY = "~/.keys/node-agent-release.pem"
-INCLUDE = ("nodeagent.py", "gamedetect.py", "install.sh", "README.md")   # 実行に要るものだけ
+INCLUDE = ("nodeagent.py", "gamedetect.py", "agentops.py", "guard.sh", "install.sh", "README.md", "CONTRACT.md")   # 実行に要るものだけ（CONTRACT は約束の文書）
 _VERSION = re.compile(r'^__version__ = "([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)"', re.M)
 _PUBKEY = re.compile(r'^PUBLIC_KEY_B64="([^"]*)"', re.M)
 
@@ -80,32 +80,66 @@ def sha256sums(entries: dict[str, bytes]) -> str:
     return "".join(f"{sha256_bytes(data)}  {name}\n" for name, data in sorted(entries.items()))
 
 
+def _openssl(args: list[str], data: bytes | None = None) -> bytes:
+    import subprocess
+
+    r = subprocess.run(["openssl", *args], input=data, capture_output=True, timeout=30)
+    if r.returncode != 0:
+        raise ValueError("openssl が失敗しました")
+    return r.stdout
+
+
 def verify(public_b64: str, data: bytes, sig_b64: str) -> bool:
-    from cryptography.exceptions import InvalidSignature
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    """Ed25519 の署名の確認（openssl の CLI。install.sh・agentops.py と同じやり方。cryptography に頼らない）。"""
+    import tempfile
+
     try:
-        Ed25519PublicKey.from_public_bytes(base64.b64decode(public_b64, validate=True)).verify(
-            base64.b64decode(sig_b64, validate=True), data)
-        return True
-    except (InvalidSignature, ValueError):
+        raw, sig = base64.b64decode(public_b64, validate=True), base64.b64decode(sig_b64, validate=True)
+    except ValueError:
         return False
+    if len(raw) != 32:
+        return False
+    der = bytes.fromhex("302a300506032b6570032100") + raw
+    with tempfile.TemporaryDirectory() as d:
+        pem, msg, sg = Path(d) / "pub.pem", Path(d) / "m", Path(d) / "s"
+        pem.write_text("-----BEGIN PUBLIC KEY-----\n" + base64.encodebytes(der).decode() + "-----END PUBLIC KEY-----\n")
+        msg.write_bytes(data)
+        sg.write_bytes(sig)
+        try:
+            _openssl(["pkeyutl", "-verify", "-pubin", "-inkey", str(pem), "-rawin", "-in", str(msg), "-sigfile", str(sg)])
+            return True
+        except ValueError:
+            return False
 
 
 def sign(key_path: Path, data: bytes) -> tuple[str, str]:
-    """(署名の base64, 公開鍵の base64)。秘密鍵は読むだけで出さない。"""
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-    key = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
-    if not isinstance(key, Ed25519PrivateKey):
-        raise ValueError("Ed25519 の秘密鍵ではありません")
-    pub = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-    return base64.b64encode(key.sign(data)).decode("ascii"), base64.b64encode(pub).decode("ascii")
+    """(署名の base64, 公開鍵の base64)。秘密鍵は openssl に読ませるだけで、中身を読まない・出さない。"""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as d:
+        msg = Path(d) / "m"
+        msg.write_bytes(data)
+        der = _openssl(["pkey", "-in", str(key_path), "-pubout", "-outform", "DER"])
+        if len(der) != 44 or not der.startswith(bytes.fromhex("302a300506032b6570032100")):
+            raise ValueError("Ed25519 の秘密鍵ではありません")
+        sig = _openssl(["pkeyutl", "-sign", "-inkey", str(key_path), "-rawin", "-in", str(msg)])
+    return base64.b64encode(sig).decode("ascii"), base64.b64encode(der[-32:]).decode("ascii")
 
 
-def package(root: Path, out_dir: Path, version: str | None = None, key_path: Path | None = None) -> dict:
-    """作って書く。戻り値: {"version","tar","signed","warnings"}。署名の鍵と install.sh の公開鍵が違えば ValueError。"""
+def dev_version(root: Path = ROOT) -> str:
+    """開発用の版（署名なしで遠隔の更新に通せる印 dev を含む）: <版>-dev.<時刻>。"""
+    import time
+
+    return f"{read_version(root)}-dev.{time.strftime('%Y%m%d%H%M%S')}"
+
+
+def package(root: Path, out_dir: Path, version: str | None = None, key_path: Path | None = None, dev: bool = False) -> dict:
+    """作って書く。戻り値: {"version","tar","signed","warnings"}。署名の鍵と install.sh の公開鍵が違えば ValueError。
+    dev=True は開発用（版に dev の印・署名しない・中の VERSION がその版になる）。"""
     actual = read_version(root)
-    if version is not None and version != actual:
+    if dev:
+        actual, key_path = dev_version(root), None
+    elif version is not None and version != actual:
         raise ValueError(f"--version {version} が nodeagent.py の __version__ {actual} と違います（版は nodeagent.py の 1 か所だけ。先に書き換えてコミットする）")
     out_dir.mkdir(parents=True, exist_ok=True)
     tar_name = f"{NAME}-{actual}.tar.gz"
@@ -118,7 +152,9 @@ def package(root: Path, out_dir: Path, version: str | None = None, key_path: Pat
     for stale in (f"{tar_name}.manifest.json", f"{tar_name}.manifest.sig"):
         (out_dir / stale).unlink(missing_ok=True)
     signed = False
-    if key_path is None or not key_path.is_file():
+    if dev:
+        warnings.append("開発用の版です（署名なし）。ペア済みで remote_ops.allow_dev_unsigned を入にした機械だけが受けます")
+    elif key_path is None or not key_path.is_file():
         warnings.append("署名の秘密鍵がありません。署名なしで作りました（Release には使えません）。鍵の作り方は node-agent/README.md の「署名の鍵」")
     else:
         manifest = build_manifest(tar_name, data, actual)
@@ -140,10 +176,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out-dir", type=Path, default=ROOT.parent / "dist" / "node-agent")
     ap.add_argument("--key", type=Path, default=None)
     ap.add_argument("--require-signature", action="store_true", help="署名できなければ失敗にする（Release 用）")
+    ap.add_argument("--dev", action="store_true", help="開発用（版に dev の印・署名なし・既定の出力は dist/node-agent-dev）")
     a = ap.parse_args(argv)
+    if a.dev and a.out_dir == ROOT.parent / "dist" / "node-agent":
+        a.out_dir = ROOT.parent / "dist" / "node-agent-dev"
     key = (a.key or Path(os.environ.get("NODE_AGENT_SIGNING_KEY") or DEFAULT_KEY)).expanduser()
     try:
-        r = package(ROOT, a.out_dir, a.version, key)
+        r = package(ROOT, a.out_dir, a.version, key, dev=a.dev)
     except (ValueError, OSError) as exc:
         print(f"作れませんでした: {exc}", file=sys.stderr)
         return 1

@@ -3,10 +3,12 @@
 # パッケージ（controldeck-node-agent-<版>.tar.gz。署名つき・docs は README）の中にも、この install.sh がそのまま入っている。
 #   install.sh install-pkg <tar.gz> [--manifest <m>] [--sig <s>] [install の引数]
 #                                            署名と sha256 を確かめてから展開し、current を切り替えて起こし直す（普通はこれ）
-#   install.sh install [--host <待ち受けの IP>] [--port 8791] [--tls self-signed|off] [--tunnel]
+#   install.sh install [--host <待ち受けの IP>] [--port 8791] [--tls self-signed|off] [--tunnel] [--linger]
 #                                            この install.sh と同じフォルダの中身（展開済みのパッケージ・リポジトリ）をそのまま入れる（署名は見ない）
 #   install.sh verify <tar.gz> [--manifest <m>] [--sig <s>]   確かめるだけ
 #   install.sh rollback                      前の版へ戻す（もう一度で元へ）
+#   install.sh apply <tar.gz> [--dev]        代理が受け取った更新を入れる（代理が systemd-run で代理の外から呼ぶ。state の incoming の中だけ）。
+#                                            署名を確かめ、入れ替えて起こし直し、APPLY_WAIT 秒のうちに新しい版が起きなければ前の版へ戻す
 #   install.sh plan                          取得・作りの手順を表示するだけ（実行しない）
 #   install.sh fetch <llama.cpp の zip の URL> <llama-swap の tar.gz の URL>
 #                                            外から取得する。利用者の許可を得てから、CONTROLDECK_ALLOW_FETCH=1 を付けて実行する
@@ -25,6 +27,10 @@ CONF="$CONF_DIR/config.json"
 STATE="$HOME/.local/share/controldeck-node"
 UNIT_DIR="$HOME/.config/systemd/user"
 UNIT="controldeck-node.service"
+RECOVER_UNIT="controldeck-node-recover.service"
+APPLY_WAIT="${CONTROLDECK_NODE_APPLY_WAIT:-90}"
+# SteamShine（同じ PC の配信のホスト）の口。基準（既定 47989）からのずらし -5・0・+1・+2・+9・+10・+11・+21 と mDNS 5353
+STEAMSHINE_OFFSETS="-5 0 1 2 9 10 11 21"
 # リリース署名の公開鍵（Ed25519・base64 の生の 32 バイト。秘密ではない）。空の間は署名の確認ができないので install-pkg は断る
 # （鍵を作った後、package.py が「署名した鍵の公開鍵とこの値が同じか」を確かめる）。
 PUBLIC_KEY_B64="+/bIMf0ynP9A86jhaJn+wZmV4TYEdcpnri9rHwjvOQQ="
@@ -92,6 +98,30 @@ PY
   tar -xzf "$tmp/swap.tgz" -C "$APP/bin" llama-swap
   chmod 755 "$APP/bin/llama-swap"
   echo "取得しました。公開の sha256 と照らしてください。"
+}
+
+steamshine_ports() {
+  local base=47989 v
+  v="$(sed -n 's/^[[:space:]]*port[[:space:]]*=[[:space:]]*\([0-9][0-9]*\)[[:space:]]*$/\1/p' "$HOME/.config/steamshine/sunshine.conf" 2>/dev/null | tail -n 1)"
+  [ -n "$v" ] && base="$v"
+  local o; for o in $STEAMSHINE_OFFSETS; do echo $((base + o)); done; echo 5353
+}
+
+# 口が使えるか: SteamShine の口と重ならない・ほかに聞いている物が無い（$1 = 口、$2 = 名前）
+check_port() {
+  local p="$1" name="$2"
+  case "$p" in ''|*[!0-9]*) die "$name の口が数ではありません: $p" ;; esac
+  if steamshine_ports | grep -qx "$p"; then die "$name の口 $p は SteamShine の口と重なります（$(steamshine_ports | tr '\n' ' ')を避けてください）"; fi
+  if python3 - "$p" <<'PY'
+import socket, sys
+s = socket.socket()
+try:
+    s.bind(("0.0.0.0", int(sys.argv[1])))
+except OSError:
+    sys.exit(0)
+sys.exit(1)
+PY
+  then die "$name の口 $p はほかの物が使っています（--port で別の口を選ぶ）"; fi
 }
 
 src_version() {  # $1 = 中身のフォルダ
@@ -190,42 +220,79 @@ deploy_release() {
   if [ "$cur" != "$ver" ]; then
     rm -rf "$dest.new"; mkdir -p "$dest.new"
     cp -p "$src/nodeagent.py" "$src/gamedetect.py" "$dest.new/"
-    for f in install.sh README.md; do [ -f "$src/$f" ] && cp -p "$src/$f" "$dest.new/"; done
+    for f in agentops.py guard.sh install.sh README.md CONTRACT.md; do [ -f "$src/$f" ] && cp -p "$src/$f" "$dest.new/"; done
     printf '%s\n' "$ver" > "$dest.new/VERSION"
     chmod 644 "$dest.new/nodeagent.py" "$dest.new/gamedetect.py"; chmod 755 "$dest.new/install.sh" 2>/dev/null || true
+    [ -f "$dest.new/agentops.py" ] && chmod 644 "$dest.new/agentops.py"
     rm -rf "$dest"; mv "$dest.new" "$dest"
     if [ -n "$cur" ]; then ln -sfn "releases/$cur" "$APP/previous.new" && mv -T "$APP/previous.new" "$APP/previous"; fi
     ln -sfn "releases/$ver" "$APP/current.new" && mv -T "$APP/current.new" "$APP/current"
   else
     echo "版 $ver はすでに current です（置き直しません）"
   fi
-  # 残すのは current と previous だけ
-  local keep_cur keep_prev d
+  # 残すのは current・previous・最後に正常だった版（lkg。ループのときの戻り先）だけ
+  local keep_cur keep_prev keep_lkg d
   keep_cur="$(basename "$(readlink "$APP/current")")"; keep_prev=""
   [ -L "$APP/previous" ] && keep_prev="$(basename "$(readlink "$APP/previous")")"
+  keep_lkg="$(cat "$STATE/lkg" 2>/dev/null | tr -d '[:space:]' || true)"
   for d in "$APP/releases"/*/; do
     d="$(basename "$d")"
-    [ "$d" = "$keep_cur" ] || [ "$d" = "$keep_prev" ] || rm -rf "$APP/releases/$d"
+    [ "$d" = "$keep_cur" ] || [ "$d" = "$keep_prev" ] || [ "$d" = "$keep_lkg" ] || rm -rf "$APP/releases/$d"
   done
+  install_guard "$src"
   rm -rf "$APP/agent"   # 旧い配置（版なし）の代理のコード。設定・鍵・モデルは別の場所なので残る
 }
 
+# 起動の見張り（guard.sh）は版のフォルダの外に置く（壊れた版のコードに頼らずに戻すため）。文法が通るときだけ入れ替える
+install_guard() {
+  local src="$1"
+  [ -f "$src/guard.sh" ] || return 0
+  bash -n "$src/guard.sh" || { echo "注意: guard.sh の文法が通らないので、前の guard.sh のまま" >&2; return 0; }
+  cp -p "$src/guard.sh" "$APP/guard.sh.new" && chmod 755 "$APP/guard.sh.new" && mv -f "$APP/guard.sh.new" "$APP/guard.sh"
+}
+
+# unit は SteamShine（steamshine.service.in）に倣う: systemd --user・Restart=on-failure・StartLimit・%t の XDG_RUNTIME_DIR と DBUS。
+# 違う所: Type=notify と WatchdogSec（固まったら systemd が止める）、ExecStartPre の guard.sh（ループの検知と lkg への戻し）、
+# OnFailure の recover（StartLimit に達したとき）、MemoryHigh/Max（漏れたら止めて起こし直し、異常として数える）。
 write_unit() {
   mkdir -p "$UNIT_DIR"
-  cat > "$UNIT_DIR/$UNIT" <<UNITEOF
+  cat > "$UNIT_DIR/$UNIT" <<'UNITEOF'
 [Unit]
 Description=ControlDeck node agent (SteamOS game PC)
 After=network-online.target
+# 繰り返しの最後の砦（10 分に 5 回で止まり、OnFailure の recover が lkg へ戻す）。先に guard.sh の「10 分に 3 回」が効く
+StartLimitIntervalSec=600
+StartLimitBurst=5
+OnFailure=controldeck-node-recover.service
 
 [Service]
-ExecStart=/usr/bin/python3 $APP/current/nodeagent.py run --config $CONF
-Restart=always
+Type=notify
+NotifyAccess=main
+Environment=XDG_RUNTIME_DIR=%t
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
+Environment=MALLOC_ARENA_MAX=2
+ExecStartPre=/bin/bash %h/controldeck-node/guard.sh pre
+# -I -S: site・利用者の site-packages を読まない（標準ライブラリだけ・起動が軽い）
+ExecStart=/usr/bin/python3 -I -S %h/controldeck-node/current/nodeagent.py run --config %h/.config/controldeck-node/config.json
+Restart=on-failure
 RestartSec=5
-KillMode=control-group
+WatchdogSec=60
+# 止め方の予算: 依頼の中断と unload（3 秒）＋llama-swap の TERM の待ち（stop_timeout 15 秒）＋KILL の後の回収（5 秒）＋余裕 7 秒
 TimeoutStopSec=30
+# 芯の常駐は約 20MB。操作の処理（必要時起動）を 2 本まで足しても収まる上限。推論の子は自分の scope に置くので数えない
+MemoryHigh=64M
+MemoryMax=128M
 
 [Install]
 WantedBy=default.target
+UNITEOF
+  cat > "$UNIT_DIR/$RECOVER_UNIT" <<'UNITEOF'
+[Unit]
+Description=ControlDeck node agent recovery (start limit hit)
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash %h/controldeck-node/guard.sh recover
 UNITEOF
   systemctl --user daemon-reload
   systemctl --user enable "$UNIT" >/dev/null
@@ -243,14 +310,16 @@ restart_if_needed() {
 }
 
 cmd_install() {  # $HERE の中身を入れる。引数: --host --port --tls --tunnel
-  local host="0.0.0.0" port="8791" tls="self-signed" tunnel=false
+  local host="0.0.0.0" port="8791" tls="self-signed" tunnel=false linger=false
   while [ $# -gt 0 ]; do
     case "$1" in
       --host) host="$2"; shift 2 ;; --port) port="$2"; shift 2 ;; --tls) tls="$2"; shift 2 ;; --tunnel) tunnel=true; shift ;;
+      --linger) linger=true; shift ;;
       *) die "不明な引数: $1" ;;
     esac
   done
   command -v python3 >/dev/null || die "python3 がありません"
+  if [ ! -f "$CONF" ]; then check_port "$port" "待ち受け"; check_port 8081 "llama-swap"; fi
   deploy_release "${SRC_DIR:-$HERE}"
   mkdir -p "$CONF_DIR" "$STATE"
   chmod 700 "$STATE" "$CONF_DIR"
@@ -279,9 +348,14 @@ PY
     fp="$(python3 "$APP/current/nodeagent.py" fingerprint --config "$CONF")"
   fi
   write_unit
-  # Game Mode（gamescope-session の自動ログイン）でも、デスクトップを開かずに起動時から動かすための lingering
-  if ! loginctl enable-linger "$USER" 2>/dev/null; then
-    echo "注意: loginctl enable-linger に失敗しました。Game Mode のログイン後に起動します（手動: sudo loginctl enable-linger $USER）" >&2
+  # 起動: Game Mode（gamescope-session の自動ログイン）で user の systemd が立ち、default.target で動く（SteamShine と同じ）。
+  # lingering は既定で有効にしない: 有効にすると SteamShine など同じ利用者の unit もログイン前に起きてしまう（SteamShine は linger を使わない決まり）。
+  if $linger; then
+    if [ -f "$UNIT_DIR/steamshine.service" ]; then
+      echo "注意: SteamShine があるので lingering を有効にしません（ログイン前に SteamShine が起きてしまう）" >&2
+    elif ! loginctl enable-linger "$USER" 2>/dev/null; then
+      echo "注意: loginctl enable-linger に失敗しました。Game Mode のログイン後に起動します" >&2
+    fi
   fi
   restart_if_needed
   echo "版: $(cat "$APP/current/VERSION")（前の版: $( [ -L "$APP/previous" ] && basename "$(readlink "$APP/previous")" || echo なし )。戻すなら: $APP/current/install.sh rollback）"
@@ -315,6 +389,73 @@ cmd_install_pkg() {
   SRC_DIR="$dir" cmd_install "${rest[@]+"${rest[@]}"}"
 }
 
+# 代理が受け取った更新を入れる。代理の外（systemd-run の一時の unit）で動く。失敗したら前の版へ戻す
+cmd_apply() {
+  [ $# -ge 1 ] || die "使い方: apply <tar.gz> [--dev]"
+  local tar dev=false real t0 newver ok=false
+  tar="$1"; shift
+  [ "${1:-}" = "--dev" ] && dev=true
+  real="$(realpath "$tar")"
+  case "$real" in "$(realpath "$STATE")/incoming/"*) ;; *) die "apply は state の incoming の中のパッケージだけです" ;; esac
+  exec 9>"$STATE/update.lock"
+  flock -n 9 || die "ほかの更新が走っています"
+  if [ "$(cat "$HOME/.local/state/steamshine/web-update.status" 2>/dev/null)" = "running" ]; then die "SteamShine の更新が走っています"; fi
+  local tmp; tmp="$(mktemp -d)"
+  write_result() {  # $1 = event, $2 = 理由
+    printf '{"event":"%s","version":"%s","from":"%s","reason":"%s","at":"%s"}\n' "$1" "${newver:-}" "${from:-}" "$2" "$(date +%Y-%m-%dT%H:%M:%S)" > "$STATE/update.json"
+  }
+  local from; from="$( [ -L "$APP/current" ] && basename "$(readlink "$APP/current")" || echo "")"
+  # どこで止まっても（verify_pkg の die を含む）結果を update.json に残す
+  APPLY_DONE=false; APPLY_REASON=error
+  trap '$APPLY_DONE || write_result update_failed "$APPLY_REASON"; rm -rf "${tmp:-}"' EXIT
+  if $dev; then
+    APPLY_REASON=dev_not_allowed
+    [ "${CONTROLDECK_NODE_DEV_UPDATE:-}" = "1" ] || die "開発用の更新は代理からの指定のときだけ"
+  else
+    APPLY_REASON=bad_signature
+    verify_pkg "$real"
+  fi
+  APPLY_REASON=bad_package
+  extract_pkg "$real" "$tmp" || die "中身を展開できません"
+  local dir; dir="$(find "$tmp" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+  newver="$(src_version "$dir")"
+  APPLY_REASON=not_dev_version
+  if $dev; then case "$newver" in *dev*) ;; *) die "開発用の版ではありません";; esac; fi
+  APPLY_REASON=manifest_mismatch
+  if ! $dev && [ -n "$VERIFIED_VERSION" ] && [ "$newver" != "$VERIFIED_VERSION" ]; then die "版が manifest と違います"; fi
+  APPLY_REASON=deploy_failed
+  t0="$(date +%s)"
+  deploy_release "$dir"
+  rm -rf "$tmp"
+  write_unit
+  systemctl --user restart "$UNIT" || true
+  local i=0
+  while [ "$i" -lt "$APPLY_WAIT" ]; do        # 新しい版が起きて agent.json を書くまで待つ
+    if python3 - "$STATE/agent.json" "$newver" "$t0" <<'PY'
+import json, os, sys
+try:
+    d = json.load(open(sys.argv[1]))
+    os.kill(int(d["pid"]), 0)
+except Exception:
+    sys.exit(1)
+sys.exit(0 if d.get("version") == sys.argv[2] and float(d.get("started", 0)) >= float(sys.argv[3]) - 1 else 1)
+PY
+    then ok=true; break; fi
+    sleep 1; i=$((i + 1))
+  done
+  rm -rf "$(dirname "$real")"
+  APPLY_DONE=true
+  if $ok; then
+    write_result update_ok ""
+    echo "入れました: $from → $newver"
+  else
+    cmd_rollback >/dev/null 2>&1 || true
+    write_result update_rolled_back "not_started_in_${APPLY_WAIT}s"
+    echo "新しい版 $newver が ${APPLY_WAIT} 秒のうちに起きなかったので $from へ戻しました" >&2
+    exit 1
+  fi
+}
+
 cmd_verify() {
   [ $# -ge 1 ] || die "使い方: verify <tar.gz> [--manifest m] [--sig s]"
   verify_pkg "$@"
@@ -341,8 +482,8 @@ cmd_status() {
 
 cmd_uninstall() {
   systemctl --user disable --now "$UNIT" 2>/dev/null || true
-  rm -f "$UNIT_DIR/$UNIT"; systemctl --user daemon-reload || true
-  rm -rf "$APP/agent" "$APP/releases" "$APP/current" "$APP/previous"
+  rm -f "$UNIT_DIR/$UNIT" "$UNIT_DIR/$RECOVER_UNIT"; systemctl --user daemon-reload || true
+  rm -rf "$APP/agent" "$APP/releases" "$APP/current" "$APP/previous" "$APP/guard.sh"
   echo "代理と unit を消しました。残り: 設定 $CONF_DIR・状態/証明書 $STATE・llama.cpp/モデル $APP（--purge で全部消す）。lingering は必要なら: loginctl disable-linger $USER"
   if [ "${1:-}" = "--purge" ]; then rm -rf "$CONF_DIR" "$STATE" "$APP"; echo "全部消しました。"; fi
 }
@@ -352,10 +493,11 @@ case "${1:-}" in
   install-pkg) shift; cmd_install_pkg "$@" ;;
   verify) shift; cmd_verify "$@" ;;
   rollback) cmd_rollback ;;
+  apply) shift; cmd_apply "$@" ;;
   version) [ -f "$APP/current/VERSION" ] && cat "$APP/current/VERSION" || src_version "$HERE" ;;
   plan) cmd_plan ;;
   fetch) shift; cmd_fetch "$@" ;;
   status) cmd_status ;;
   uninstall) shift; cmd_uninstall "$@" ;;
-  *) sed -n '2,19p' "$0"; exit 2 ;;
+  *) sed -n '2,22p' "$0"; exit 2 ;;
 esac

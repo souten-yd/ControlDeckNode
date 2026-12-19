@@ -1,0 +1,33 @@
+{
+  "_note": "ControlDeck とノードの代理（node-agent）の約束の見本。正本は node-agent/CONTRACT.md。node-agent/tests/contract_examples.json と同じ中身に保つ（同じリポジトリにある間は backend/tests/test_node_contract.py が突き合わせる）。",
+  "schema": "controldeck-node/1",
+  "status": {"schema": "controldeck-node/1",
+             "node": {"id": "steamos-pc", "kind": "steamos-vulkan", "agent_version": "0.2.0"},
+             "busy": false, "reason": null, "since": null, "resume_at": null, "game": null, "manual_disabled": false,
+             "gpu": {"vendor": "amd", "busy_percent": 3, "vram_used_mb": 9000, "vram_total_mb": 16384},
+             "server": {"state": "running", "pid": 4242, "loaded": ["qwen-14b"], "available": ["qwen-14b", "gemma-12b"],
+                        "slots": {"total": 2, "in_use": 0}, "last_error": null},
+             "switching": null, "switch_cost": {"seconds": 60, "hold_seconds": 300, "hold_until": null},
+             "inflight": 0, "ops": ["diag", "events", "power", "update", "rollback", "logs", "models"], "time": 1700000000.0},
+  "busy_status": {"schema": "controldeck-node/1", "node": {"id": "steamos-pc", "kind": "steamos-vulkan", "agent_version": "0.2.0"},
+                  "busy": true, "reason": "streaming", "game": {"app_id": "steamshine", "name": "配信中（SteamShine）", "source": "steamshine", "pids": [77]},
+                  "server": {"state": "stopped", "pid": null, "loaded": [], "available": ["qwen-14b"], "slots": null, "last_error": null}},
+  "events": {"events": [
+      {"ts": 1700000000000000001, "at": "2026-12-19T10:00:00", "kind": "game_start", "version": "0.2.0", "app_id": "1245620", "name": "ELDEN RING"},
+      {"ts": 1700000000000000002, "at": "2026-12-19T10:30:00", "kind": "game_end", "version": "0.2.0", "app_id": "1245620"},
+      {"ts": 1700000000000000003, "at": "2026-12-19T11:00:00", "kind": "loop_rollback", "from": "0.3.0", "to": "0.2.0", "crashes": 3, "reason": "loop"},
+      {"ts": 1700000000000000004, "at": "2026-12-19T11:00:05", "kind": "agent_start", "version": "0.2.0", "abnormal": true}
+    ], "version": "0.2.0"},
+  "alert_kinds": ["child_giveup", "loop_rollback", "loop_no_lkg", "start_limit", "update_rolled_back", "update_failed", "power_failed", "memory_low"],
+  "diag_keys": ["schema", "version", "current", "previous", "lkg", "bad_versions", "restarts", "child", "gpu", "disk", "memory", "parts",
+                "gaming", "busy", "reason", "game", "errors", "clock", "cert", "warnings", "ops"],
+  "diag_schema": "controldeck-node-diag/1",
+  "refusal": {"error": {"message": "ゲーム中です（force で強行。Steam の抑止で断られることがあります）", "type": "refused", "code": "gaming"}},
+  "power_actions": ["suspend", "poweroff", "reboot"],
+  "refusal_codes": ["gaming", "streaming", "inference_running", "in_progress", "disabled", "bad_action", "bad_signature", "manifest_mismatch",
+                    "bad_version", "dev_not_allowed", "not_dev_version", "bad_package", "bad_path", "steamshine_updating", "ops_busy"],
+  "update_headers": ["X-Manifest", "X-Signature", "X-Dev", "X-Allow-Bad"],
+  "paths": {"GET": ["/health", "/status", "/v1/models", "/diag", "/control/events", "/control/logs", "/control/models"],
+            "POST": ["/v1/*", "/control/disable", "/control/enable", "/control/power", "/control/update", "/control/rollback",
+                     "/control/models/add", "/control/models/remove", "/control/models/load", "/control/models/unload"]}
+}
