@@ -3,7 +3,7 @@
 規約の原本は `AGENTS.md`（日本語・要望の噛み砕き・試験に目的と根拠・関門・秘密・再発明しない・標準ライブラリだけ・任意のシェルの口を作らない・root で動かさない・署名の鍵は読まない）。ここには、いま知っておくべきことだけを書く。
 
 ## いまの状態（2026-12-19）
-- ControlDeck の `node-agent/` から `git subtree split` で変更の記録ごと移した。版は 0.2.1（`nodeagent.py` の `__version__`）。Release のタグは `v<版>`。旧 `node-agent-v0.1.0`（ControlDeck の Release）は残してある。
+- ControlDeck の `node-agent/` から `git subtree split` で変更の記録ごと移した。版は 0.2.2（`nodeagent.py` の `__version__`）。Release のタグは `v<版>`。旧 `node-agent-v0.1.0`（ControlDeck の Release）は残してある。
 - 約束の正本は `CONTRACT.md`。ControlDeck 側の入口は `deck.sh node-agent package` と `deck.sh node <名前> …`（手元の写し `/data1tb/ControlDeck/ControlDeckNode`、変えるなら `CONTROLDECK_NODE_REPO`）。
 - **実機（ゲーム用 PC）では未確認の点が多い**。一覧と状態は `docs/ISSUES.md`。実機の手順は README「実機で確かめる手順」。
 

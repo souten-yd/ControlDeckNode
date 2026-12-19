@@ -436,7 +436,10 @@ def op_diag(req: dict, runner=None) -> dict:
         "uptime_s": req.get("uptime_s"), "threads": req.get("threads"), "ops_running": req.get("ops_running"),
         "lkg_marked_this_run": req.get("lkg_marked"),
         "stream_source": req.get("stream_source"),
-        "warnings": warnings_of(cfg),
+        "allowed_peers": req.get("allowed_peers") or [], "peer_rejects": req.get("peer_rejects") or 0,
+        "listen_hosts": req.get("listen_hosts") or [],
+        "warnings": warnings_of(cfg) + [f"待ち受けの住所 {h} をまだ bind できません（{why}）。10 秒ごとに再試行します"
+                                        for h, why in (req.get("listen_pending") or {}).items()],
         "ops": nodeagent.ops_enabled(cfg),
     }
     return out(200, body)

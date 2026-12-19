@@ -9,6 +9,8 @@
 ## 1. つなぎ方（ペア）
 - 口は 1 つ（既定 `8791`。SteamShine の口 47984・47989〜47991・47998〜48000・48010 と mDNS 5353 は使わない。SteamShine の `port` を変えていればその基準からずらした口）。
 - 通信は **TLS（自己署名。ControlDeck は証明書の sha256 を固定＝ピン留め）** か、WireGuard・Tailscale の中の http（代理の設定 `trusted_tunnel: true`）か loopback だけ。
+- **接続元の制限**: 設定 `allowed_peers`（CIDR の並び。例 `["192.168.68.200/32","100.64.0.0/10"]`）。既定は空で、空なら絞らない（後方互換）。loopback は常に許す。IPv4 の写像（`::ffff:a.b.c.d`）は IPv4 として照らす。許していない接続元は accept の直後（TLS の握手の前）に閉じ、監査（`audit.jsonl`）に `op=connect`・`result=denied`・`reason=peer_not_allowed` を同じ IP で 1 分に 1 行まで残す。`/diag` に `allowed_peers`・`peer_rejects`（拒んだ数）。
+- **待ち受けの住所**: 設定 `listen_host` は文字列 1 つか、その並び。まだ機械に無い住所（ログイン直後の Tailscale など）も `IP_FREEBIND` で待ち受け、bind できない住所は落ちずに 10 秒ごとに再試行し、`/diag` の `warnings` に出す。TLS なしは全部が loopback か `trusted_tunnel` のときだけ。ControlDeck はピン留めのとき証明書の sha256 だけを照らす（ホスト名は見ない）ので、住所を変えても証明書は作り直さない。
 - 鍵は `Authorization: Bearer <鍵>`。代理は sha256 だけ保存し（`api_key_sha256`）、鍵の値をログ・応答に出さない。鍵が無い・違うは **401**。`/health`・`/status` も同じ（鍵なしで読める口は無い）。ControlDeck の probe（`nodes.py` の `probe` → `auth_headers`）も `/models`・`/health`・`/status` の全部に `Authorization` を付けて呼ぶ（2026-12-19 確認）。
 - **ペア済み** = ControlDeck の登録に鍵があり、https なら証明書の sha256 を固定している（http は Tailscale・WireGuard・loopback）。遠隔の操作（4 節）はペア済みのノードだけ（ControlDeck の `node_ops.paired`）。RunPod などの外部の GPU は対象外。
 - 鍵の回し替え: 代理で `nodeagent.py genkey` → 新しい鍵を ControlDeck の登録へ（宛先・鍵を変えると手元の昇格は取り消され、もう一度の明示が要る）。証明書の回し替え: 代理の `node.crt`・`node.key` を消して起こし直す → 新しい sha256 を登録へ。期限は `/diag` の `cert.not_after`。
@@ -61,6 +63,7 @@ ControlDeck は busy のノードへ振らず、開始前の 503（`X-Node-Busy`
 | `memory_low`（`available_mb`） | 空きメモリが少ないのでモデルを外した | 掲示板・通知 |
 | `loop_rollback`（`from`・`to`・`crashes`・`reason`）・`loop_no_lkg`・`start_limit`（`version`・`reason`・`trial`・`detail`） | 再起動のループ・起動の上限・設定の誤りで、試用中の版を最後に正常だった版へ戻した（`reason` は `loop`・`start_limit`・`config_error`）・戻す版が無い・止めたままにした（`start_limit`。`reason` は `start_limit` か `config_error`、`trial` は false、`detail` は設定の誤りの理由）（guard.sh が書く） | 掲示板・通知 |
 | `update_ok`・`update_rolled_back`・`update_failed`（`version`・`from`・`reason`） | 更新の結果（install.sh apply が書き、次の起動で代理が拾う） | 掲示板。戻し・失敗は通知 |
+| `bad_version_cleared`（`version`） | 手で入れ直した版を bad-versions から外した（install.sh が書く） | 掲示板 |
 | `lkg`（`lkg`） | 最後に正常だった版の印を付けた | 掲示板 |
 | `power`（`action`・`force`）・`power_failed`（`action`・`detail`） | 電源の操作を受けた・断られた（polkit・Steam の抑止など） | 掲示板。failed は通知 |
 | `model_added`・`model_removed`（`model`） | モデルの登録・消去 | 掲示板 |
@@ -104,6 +107,7 @@ ControlDeck は busy のノードへ振らず、開始前の 503（`X-Node-Busy`
 - OnFailure の recover（`guard.sh recover`）: `systemctl --user show` の `Result` を見て、`start-limit-hit`（StartLimit に達した）か `exit-code` かつ `ExecMainStatus=2`（設定の誤り）のときだけ動く。それ以外（自動の再起動の途中。古い systemd は失敗のたびに OnFailure が動く）は何も書かず何もしない。
   戻すのは、いまの版が**試用中**（最後に正常だった版 lkg と違い、lkg が実在する）のときだけ。lkg へ設定の控えごと戻し、壊れた版を bad-versions に書いて起こし直す（理由は `start_limit` か `config_error`）。
   試用中でない（前から入っている版・lkg が無い）なら起こさず止めたままにし、出来事 `start_limit`（`reason`・`trial: false`・`detail`）と recovery.json を残す。設定の誤りの理由は、代理が止まる前に `run/config-error` へ書き、guard.sh が `detail` へ写す。
+- 手で（または更新で）入れた時刻は `installed.log` に残り、guard.sh は、その版の異常終了のうち印より後の分だけを数える（戻した直後の入れ直しが、残っている古い記録ですぐ戻されない）。手で入れた版は bad-versions から外れる（遠隔の更新は外さず、悪い版を断る）。戻した後の start は戻した版で starts.log に記録される。
 - ループ: いまの版が 10 分に 3 回、異常で止まったら（`run/running` の印が残ったまま次の起動）、guard.sh が最後に正常だった版（芯が 300 秒健康に回った版）へ、設定の控え（`lkg-config.json`）ごと戻し、
   戻した版を `bad-versions` に書く（自動では入れ直さない）。guard.sh は版のフォルダの外（`~/controldeck-node/guard.sh`）にあり、壊れた版のコードを読まない。
 - 推論の子（llama-swap・llama-server）は自分の scope（`controldeck-node-swap-*`）に置く（代理の MemoryMax が推論に効かない）。応答なし・落ちた・メモリが枯れたら子だけ起こし直す。10 分に 3 回を超えたら 10 分あきらめる。
