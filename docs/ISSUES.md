@@ -34,3 +34,5 @@
 | 26 | 確かめた（2026-12-19） | 電源の自動の操作（自動で眠らせる・切る）が有効になっていないか | 自動の電源の機能は無い（電源は `/control/power` の依頼でだけ動く。試験 `test_no_automatic_power_operation`）。足すときは既定を無効に・条件に状態の口の `power.safe` と logind の IdleHint を入れる（CONTRACT.md 2.1） |
 | 27 | 直した（同上） | install.sh plan の 0x7550 の GPU の行で、入れ子の `$(...)` が単一引用符の中に入り、文字のまま出るはずだった（実機のセッションの指摘） | 変数 `note` に組み立てて出す。`CONTROLDECK_NODE_DRM` で /sys/class/drm の場所を差し替えられるようにし、その分岐を通す試験 `PlanGpuLineTests` を足した |
 | 28 | 未対応（候補） | 芯の RssAnon がスクリプトの直接起動では 15.4 MB。モジュールとして import して起動すると 7.6 MB（実測）。常駐の目安（約 12.5 MB）を超え、test_memory の上限（16 MB）に近い | unit の ExecStart を import 起動にする（`-c "import nodeagent; nodeagent.main()"`）。実機の systemd・guard.sh・更新の流れを確かめてから別の版で |
+| 29 | 未対応（次の版） | 明け渡しの `_stop` は、止め始めた時点の子孫の一覧に SIGKILL を送る。SIGTERM を待つ間に生まれた子孫は対象に入らない。また待つ間に pid が使い回されると、別のプロセスを止めるおそれがある（実機のセッションがコードを読んで指摘・2026-12-19） | SIGKILL の直前に子孫をもう一度たどる。pid と /proc/<pid>/stat の starttime の組で照らす |
+| 30 | 未対応（次の版・小） | webui の `peer_uid_ok` は、/proc/net/tcp に接続が見つからないときに許す（同じ機械の別の利用者を断る守りが、見つからない場合に効かない）。1 人で使う機械では実害は小さい | 見つからないときは断る（fail closed）。IPv6 の tcp6 も見る |
