@@ -1,0 +1,15 @@
+# 問題の台帳（ControlDeckNode）
+
+根本の問題・急ぎの問題・すぐ直せない問題を載せる。直したら「状態」を閉じ、日付と直し方を書く。直したら、それを検知する診断（/diag の warnings・出来事）も足す。
+
+2026-12-19 に ControlDeck から移した時点で、実機（ゲーム用 PC）で確かめていない点を次に載せる。試験（模擬の /proc・/sys・偽の systemctl）は合格しているが、模擬は実機の代わりにならない。
+
+| # | 状態 | 点 | 確かめ方・直し方 |
+|---|---|---|---|
+| 1 | 未確認 | 電源操作（suspend・poweroff・reboot）が SteamOS の user サービスから通るか。調べた範囲では Game Mode の active なセッションなら通る見込み・ゲーム中は Steam の抑止で通らない見込み | README「実機で確かめる手順」の 2・3。通らなければ代理は断りを返す（power_failed）。root が要るなら作らずに利用者へ報告 |
+| 2 | 未確認 | Wake-on-LAN の復帰（眠らせた機械が WoL で起きるまでの秒・BIOS と NIC の設定） | ControlDeck から suspend → wake。復帰までの秒を記録 |
+| 3 | 未確認 | 更新（署名つき・開発用）と戻し（lkg）の実機での通し。systemd-run で入れ替え、起きなければ前の版へ戻る | `deploy` → diag の version、わざと壊した版で自己回復を確かめる |
+| 4 | 未確認 | 自己回復（watchdog・StartLimit・OnFailure・guard.sh のループ判定）が実機の systemd で意図どおり働くか | 代理を kill・壊した版で何回起きるか、lkg へ戻るか |
+| 5 | 未確認 | Python 3.14 での動作（SteamOS が 3.14 になったとき。開発機は 3.12） | 3.14 の環境で `python3 -m unittest discover -s tests -t .` と芯の RSS（`packaging/measure_rss.py`） |
+| 6 | 未確認 | SteamShine と同時に動かしたときの競合（口・unit・配信中の扱い・更新の同時実行） | 配信中に代理が推論を断る・止めるか。SteamShine の更新と代理の更新を重ねない |
+| 7 | 未確認 | 芯の常駐メモリが実機でも約 25 MB（RssAnon 約 12.5 MB）に収まるか | 実機で `packaging/measure_rss.py` |

@@ -1,4 +1,4 @@
-"""ノードの代理（node-agent/）の「配れる形」（パッケージ・署名・入れる側）の試験（backend/tests/test_node_agent_package.py から移した。
+"""ノードの代理の「配れる形」（パッケージ・署名・入れる側）の試験（backend/tests/test_node_agent_package.py から移した。
 unittest・標準ライブラリと openssl の CLI だけ）。一時の HOME で模擬し、実機（SteamOS）・本番・外へは触れない。systemctl・loginctl は記録だけの偽物。
 
 目的: (1) パッケージに実行に要るものだけ（INCLUDE と VERSION）が入り、試験・packaging は入らず、同じ入力から同じ sha256 になること
@@ -125,7 +125,7 @@ class PackageBuildTests(PkgBase):
 
     def test_version_has_one_source_and_mismatch_is_refused(self):
         """目的: 版は nodeagent.py の __version__ の 1 か所だけ。違う --version は断る。
-        根拠: 利用者 2026-12-03（版の取り違えを防ぐ。Release のタグは node-agent-v<版>）。"""
+        根拠: 利用者 2026-12-03（版の取り違えを防ぐ。Release のタグは v<版>）。"""
         with self.assertRaisesRegex(ValueError, "__version__"):
             pkg.package(SRC, self.tmp / "o", "9.9.9")
 

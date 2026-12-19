@@ -26,7 +26,7 @@ import sys
 import tarfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]          # node-agent/
+ROOT = Path(__file__).resolve().parents[1]          # このリポジトリの直下
 NAME = "controldeck-node-agent"
 DEFAULT_KEY = "~/.keys/node-agent-release.pem"
 INCLUDE = ("nodeagent.py", "gamedetect.py", "agentops.py", "guard.sh", "install.sh", "README.md", "CONTRACT.md")   # 実行に要るものだけ（CONTRACT は約束の文書）
@@ -155,7 +155,7 @@ def package(root: Path, out_dir: Path, version: str | None = None, key_path: Pat
     if dev:
         warnings.append("開発用の版です（署名なし）。ペア済みで remote_ops.allow_dev_unsigned を入にした機械だけが受けます")
     elif key_path is None or not key_path.is_file():
-        warnings.append("署名の秘密鍵がありません。署名なしで作りました（Release には使えません）。鍵の作り方は node-agent/README.md の「署名の鍵」")
+        warnings.append("署名の秘密鍵がありません。署名なしで作りました（Release には使えません）。鍵の作り方は README.md の「署名の鍵」")
     else:
         manifest = build_manifest(tar_name, data, actual)
         sig, pub = sign(key_path, manifest)
@@ -173,13 +173,13 @@ def package(root: Path, out_dir: Path, version: str | None = None, key_path: Pat
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--version", default=None)
-    ap.add_argument("--out-dir", type=Path, default=ROOT.parent / "dist" / "node-agent")
+    ap.add_argument("--out-dir", type=Path, default=ROOT / "dist" / "node-agent")
     ap.add_argument("--key", type=Path, default=None)
     ap.add_argument("--require-signature", action="store_true", help="署名できなければ失敗にする（Release 用）")
-    ap.add_argument("--dev", action="store_true", help="開発用（版に dev の印・署名なし・既定の出力は dist/node-agent-dev）")
+    ap.add_argument("--dev", action="store_true", help="開発用（版に dev の印・署名なし・既定の出力は dist/node-agent-dev。dist/ は git に入れない）")
     a = ap.parse_args(argv)
-    if a.dev and a.out_dir == ROOT.parent / "dist" / "node-agent":
-        a.out_dir = ROOT.parent / "dist" / "node-agent-dev"
+    if a.dev and a.out_dir == ROOT / "dist" / "node-agent":
+        a.out_dir = ROOT / "dist" / "node-agent-dev"
     key = (a.key or Path(os.environ.get("NODE_AGENT_SIGNING_KEY") or DEFAULT_KEY)).expanduser()
     try:
         r = package(ROOT, a.out_dir, a.version, key, dev=a.dev)

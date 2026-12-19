@@ -1,4 +1,4 @@
-"""ControlDeck との約束の見本（contract_examples.json。正本は node-agent/CONTRACT.md）と、代理の本物の応答の鍵の集まりを突き合わせる試験。
+"""ControlDeck との約束の見本（contract_examples.json。正本は CONTRACT.md）と、代理の本物の応答の鍵の集まりを突き合わせる試験。
 /status は芯が、/diag は本物の agentops の子プロセスが答える（HOME は一時・PATH は空のフォルダ）。
 
 目的: 代理が返す /status・/diag に、ControlDeck 側が頼る鍵が揃っていること（片方だけ変えて約束がずれるのを止める）。

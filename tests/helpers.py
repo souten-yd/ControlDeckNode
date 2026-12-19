@@ -1,6 +1,6 @@
 """node-agent の試験の共通部品（標準ライブラリだけ。ControlDeck の backend にも pytest にも頼らない）。
 
-流し方: cd <リポジトリ> && python3 -m unittest discover -s node-agent/tests -t node-agent -v
+流し方: cd <リポジトリ> && python3 -m unittest discover -s tests -t . -v
 
 安全の決まり（全試験）: 本物の systemctl・systemd-run・loginctl・journalctl・timedatectl・電源の操作・外への通信を起こさない。
 シェルの台本・必要時起動の子プロセスは、PATH の先頭に偽物（呼ばれた引数を FAKE_LOG へ記録するだけ）を置いた一時フォルダ・HOME を一時にして動かす。
@@ -24,8 +24,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-AGENT_DIR = Path(__file__).resolve().parents[1]          # node-agent/
-import nodeagent  # noqa: E402  （discover の -t node-agent で node-agent/ が sys.path に入る）
+AGENT_DIR = Path(__file__).resolve().parents[1]          # このリポジトリの直下
+import nodeagent  # noqa: E402  （discover の -t . で リポジトリの直下が sys.path に入る）
 import gamedetect  # noqa: E402,F401
 
 KEY = "cdn-test-key"
