@@ -3,6 +3,7 @@
 目的: 代理が固まらず・子が落ちても、子だけを起こし直して知らせること（繰り返すなら一定時間あきらめる）。応答なし・メモリ枯渇にも自分で手当てすること。
 根拠: 2026-12-19 利用者の依頼「遠隔の電源・更新・自己回復・ループで前の版へ完全復帰・診断・メモリ軽量・SteamShine と競合しない」（自己回復）。
 """
+import json
 import os
 import socket
 import tempfile
@@ -46,6 +47,43 @@ class WatchdogNotifyTests(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if k != "NOTIFY_SOCKET"}
         with mock.patch.dict(os.environ, env, clear=True):
             self.assertFalse(nodeagent.sd_notify("WATCHDOG=1"))
+
+
+class SlotsTtlTests(AgentCase):
+    def test_slots_not_read_while_idle_and_read_directly_while_busy(self):
+        """目的: 依頼が無い間は llama-swap の /upstream/<model>/slots を叩かない（ttl が延びてモデルが外れない）。依頼が流れている間は
+          /running の proxy の口へ直に読んで枠を把握する（proxy が無いときだけ /upstream）。
+        根拠: 0.5.0 の実機（Steam Deck・Strata・ttl 600 秒）で 1 時間 50 分たってもモデルが載ったまま。5 tick ごとの /upstream/…/slots が利用と数えられた（ISSUES #35・2026-12-20）。"""
+        self.running()
+        paths, raw = [], []
+        def http_get(path, timeout=2.0):
+            paths.append(path)
+            if path == "/running":
+                return 200, json.dumps({"running": [{"model": "a", "state": "ready", "proxy": "http://127.0.0.1:5801"}]}).encode()
+            return 200, b"[]"
+        self.sup.http_get = http_get
+        orig = nodeagent.http_get_raw
+        nodeagent.http_get_raw = lambda port, path, timeout=2.0, **k: (raw.append((port, path)) or (200, b'[{"is_processing": true}, {"is_processing": false}]'))
+        self.addCleanup(setattr, nodeagent, "http_get_raw", orig)
+        for _ in range(12):
+            self.clock[0] += 1
+            self.sup.tick()
+        self.assertFalse([p for p in paths if "/upstream/" in p])      # 依頼が無い間は llama-swap の利用に数えられる読みをしない
+        self.assertEqual(raw, [])
+        self.sup.inflight.add(object())
+        for _ in range(6):
+            self.clock[0] += 1
+            self.sup.tick()
+        self.assertEqual(self.sup.slots, {"total": 2, "in_use": 1})
+        self.assertEqual(raw[0], (5801, "/slots"))
+        self.assertFalse([p for p in paths if "/upstream/" in p])      # proxy があれば llama-swap を通さない
+        self.sup.inflight._items.clear()
+        self.sup._refresh_slots()
+        self.assertEqual(self.sup.slots, {"total": 2, "in_use": 0})
+        self.sup.proxy_ports = {}                                       # proxy の口が分からないときは、依頼中だけ /upstream
+        self.sup.inflight.add(object())
+        self.sup._refresh_slots()
+        self.assertEqual([p for p in paths if "/upstream/" in p], ["/upstream/a/slots"])
 
 
 class ChildSupervisionTests(AgentCase):

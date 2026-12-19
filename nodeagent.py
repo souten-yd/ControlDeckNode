@@ -34,7 +34,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gamedetect  # noqa: E402
 
-__version__ = "0.5.0"  # 版の置き場はここ 1 か所（packaging/package.py と Release のタグ v<版> がこれを読む）
+__version__ = "0.5.1"  # 版の置き場はここ 1 か所（packaging/package.py と Release のタグ v<版> がこれを読む）
 def _installed_version() -> str:
     """版のフォルダの VERSION（パッケージが書く。開発用の版 <版>-dev.<時刻> もここ）。無ければ __version__。"""
     try:
@@ -376,16 +376,35 @@ def strata_spec(cfg: dict, m: dict) -> tuple[dict | None, list[str]]:
     return {"exe": exe, "args": args, "env": env, "cwd": cwd or "", "port_arg": port_arg, "ctx": ctx, "run_config": run_config}, []
 
 
+def _proxy_port(url) -> int | None:
+    """/running の proxy（http://127.0.0.1:58xx）の口。127.0.0.1・localhost 以外・形の違う物は None（外へ読みに行かない）。"""
+    if not isinstance(url, str):
+        return None
+    m = re.fullmatch(r"https?://(?:127\.0\.0\.1|localhost):(\d{2,5})/?", url.strip())
+    return int(m.group(1)) if m and 0 < int(m.group(1)) < 65536 else None
+
+
+# 書き込み先の項目（無くてよい。初回はまだ無い）。判定の「在るべき入力」から除く（0.5.1・#34）
+_OUTPUT_KEYS = frozenset({"log", "logs", "log_file", "logfile", "log_path", "log_dir", "pid", "pidfile", "pid_file", "state", "state_file",
+                          "state_dir", "output", "output_dir", "out", "out_file", "cache_dir", "stats_file", "trace_file"})
+
+
+def _is_output_key(k) -> bool:
+    k = str(k).lower().replace("-", "_")
+    return k in _OUTPUT_KEYS or k.endswith(("_log", "_log_file", "_pid_file", "_output_dir", "_out_file"))
+
+
 def _json_paths(o, out: list[str], depth: int = 0) -> None:
-    """JSON の中の絶対パスの形の文字列（/ で始まる）を集める（読むだけ）。"""
+    """JSON の中の絶対パスの形の文字列（/ で始まる）を集める（読むだけ）。log・pid・出力先などの書き込み先の項目は除く。"""
     if depth > 12:
         return
     if isinstance(o, str):
         if o.startswith("/"):
             out.append(o)
     elif isinstance(o, dict):
-        for v in o.values():
-            _json_paths(v, out, depth + 1)
+        for k, v in o.items():
+            if not _is_output_key(k):
+                _json_paths(v, out, depth + 1)
     elif isinstance(o, list):
         for v in o:
             _json_paths(v, out, depth + 1)
@@ -396,8 +415,19 @@ def strata_missing(spec: dict) -> list[str]:
     run_config の JSON の中の絶対パスの値（native・pack・expert-profile・tokenizer・mmproj など。JSON は読むだけ）。"""
     miss = [] if os.access(spec["exe"], os.X_OK) else [spec["exe"]]
     paths = []
+    skip = False        # --log-file X のように書き込み先を次の引数で渡す形も除く
     for a in spec["args"]:
-        paths.append(a.split("=", 1)[1] if a.startswith("-") and "=" in a else a)
+        if skip:
+            skip = False
+            continue
+        if a.startswith("-"):
+            opt, eq, val = a.partition("=")
+            if _is_output_key(opt.lstrip("-")):
+                skip = not eq
+                continue
+            paths.append(val if eq else a)
+        else:
+            paths.append(a)
     if spec.get("run_config"):
         rc = spec["run_config"]
         try:
@@ -875,6 +905,7 @@ class Supervisor:
         self.last_game_seen = 0.0
         self._seen = 0
         self._manual_api = False
+        self.proxy_ports: dict[str, int] = {}      # 読み込み済みモデルの proxy の口（/running の proxy。127.0.0.1 だけ）
         self.loaded: tuple[str, ...] = ()          # 読み込み済みのモデル（llama-swap の /running）
         self.switched_at = 0.0                     # 読み込み済みの集合が変わった時刻（保つ時間の起点）
         self._preloading = False
@@ -1164,7 +1195,9 @@ class Supervisor:
         if data is None:
             return False
         items = data.get("running", []) if isinstance(data, dict) else data
-        names = tuple(sorted(i["model"] for i in items if isinstance(i, dict) and i.get("state", "ready") == "ready" and "model" in i))
+        ready = [i for i in items if isinstance(i, dict) and i.get("state", "ready") == "ready" and "model" in i]
+        names = tuple(sorted(i["model"] for i in ready))
+        self.proxy_ports = {i["model"]: p for i in ready if (p := _proxy_port(i.get("proxy"))) is not None}
         if names != self.loaded:
             if set(names) - set(self.loaded):
                 self.switched_at = now
@@ -1172,8 +1205,24 @@ class Supervisor:
         return True
 
     def _refresh_slots(self) -> None:
+        """枠（slots）の数。llama-swap の /upstream/<model>/ は「利用」と数えられ ttl を延ばす（依頼が無くても 5 tick ごとに読むと、
+        モデルが外れない。0.5.0 の実機の報告）ので、(1) 依頼が流れている間（inflight が 1 本以上）だけ読み、
+        (2) /running の proxy の口があればそこへ直に読む（llama-swap を通さない）。無い口のときだけ /upstream を使う（依頼が流れている間に限る）。
+        依頼が無い間は枠は使われていないので、直近の総数と in_use=0 を保つ（読まない）。"""
+        if not self.loaded:
+            self.slots = None
+            return
+        if not self.inflight.count():
+            if self.slots is not None:
+                self.slots = {"total": self.slots["total"], "in_use": 0}
+            return
+        model = self.loaded[0]
         try:
-            code, body = self.http_get(f"/upstream/{self.loaded[0]}/slots") if self.loaded else (0, b"")
+            port = self.proxy_ports.get(model)
+            if port is not None:
+                code, body = http_get_raw(port, "/slots", 1.0)
+            else:
+                code, body = self.http_get(f"/upstream/{model}/slots")
             lst = json.loads(body) if code == 200 else None
         except (OSError, ValueError):
             lst = None

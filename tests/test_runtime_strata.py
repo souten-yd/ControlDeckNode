@@ -182,6 +182,19 @@ class MissingPartsTests(StrataBase):
         self.assertEqual(sup.missing_parts(4000.0), ["llama-server"])
 
 
+class OutputKeyTests(StrataBase):
+    def test_log_and_output_paths_are_not_required_inputs(self):
+        """目的: run_config の log・pid・出力先の項目（書き込み先。初回はまだ無い）は「在るべきファイル」と見ず、ファイルが無くても部品ありと判定する。
+          入力ファイル（native など）が無ければ今までどおり部品なし。args の --log-file X も同じ。
+        根拠: 0.5.0 の実機（Steam Deck・Strata）で run_config の "log" のパスが無く、初回が not_installed になった（ISSUES #34・2026-12-20）。"""
+        self.run_config.write_text(json.dumps({"native": str(self.native), "log": str(self.tmp / "no" / "strata.log"),
+                                               "pid_file": str(self.tmp / "no.pid"), "env": {"log_file": str(self.tmp / "no2.log")}}))
+        self.with_model("q4", args=["--log-file", str(self.tmp / "no3.log"), "--pid-file=" + str(self.tmp / "no4.pid")])
+        self.assertEqual(nodeagent.strata_models(self.cfg)["q4"]["missing"], [])
+        self.native.unlink()
+        self.assertEqual(nodeagent.strata_models(self.cfg)["q4"]["missing"], [str(self.native)])
+
+
 class ExposureTests(StrataBase):
     def test_runtime_in_status_models_and_diag(self):
         """目的: /status の server.runtimes・agentops の models_list の runtime・diag の model_runtimes と warnings（断られた項目・部品なし）に runtime が出る。
