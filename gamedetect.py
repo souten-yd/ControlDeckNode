@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 
 # Steam の道具の AppId（ゲームではない）。ずれたら設定の ignore_app_ids で足す。
 # 228980 Steamworks Common Redistributables / 1070560 Linux Runtime 1.0 (scout) / 1391110 (soldier) / 1628350 (sniper)
@@ -204,43 +205,97 @@ def steamshine_running(procs: list[Proc]) -> bool:
 
 def parse_activity(code: int, body: bytes) -> dict | None:
     """状態の口の応答を検めて dict（status=true・schema_version=1・streaming.state が文字列）を返す。それ以外は None。"""
+    return _check_activity(code, body)[0]
+
+
+def _check_activity(code: int, body: bytes) -> tuple[dict | None, str | None]:
+    """(応答, 読めなかった理由)。理由は短い符号: http_<code>・bad_json・bad_schema。"""
     if code != 200:
-        return None
+        return None, f"http_{code}"
     try:
         import json   # 状態の口を読むときだけ
         data = json.loads(body)
     except (ValueError, TypeError):
-        return None
+        return None, "bad_json"
     if not isinstance(data, dict) or data.get("status") is not True or data.get("schema_version") != ACTIVITY_SCHEMA:
-        return None
+        return None, "bad_schema"
     st = data.get("streaming")
     if not isinstance(st, dict) or not isinstance(st.get("state"), str):
-        return None
-    return data
+        return None, "bad_schema"
+    return data, None
+
+
+def _http_body(raw: bytes) -> tuple[int, bytes]:
+    """HTTP/1.x の応答（接続を閉じるまで読んだ全部）から (状態コード, 本文)。Content-Length・chunked・閉じるまで、のどれでも読む。"""
+    head, _, rest = raw.partition(b"\r\n\r\n")
+    lines = head.split(b"\r\n")
+    parts = lines[0].split(b" ", 2)
+    if len(parts) < 2 or not parts[0].startswith(b"HTTP/") or not parts[1].isdigit():
+        return 0, b""
+    hdr = {}
+    for ln in lines[1:]:
+        k, _, v = ln.partition(b":")
+        hdr[k.strip().lower()] = v.strip().lower()
+    if b"chunked" in hdr.get(b"transfer-encoding", b""):
+        out, buf = b"", rest
+        while True:
+            size_line, _, buf = buf.partition(b"\r\n")
+            try:
+                n = int(size_line.split(b";")[0], 16)
+            except ValueError:
+                return 0, b""
+            if n == 0:
+                break
+            out, buf = out + buf[:n], buf[n + 2:]
+        return int(parts[1]), out
+    if hdr.get(b"content-length", b"").isdigit():
+        rest = rest[:int(hdr[b"content-length"])]
+    return int(parts[1]), rest
+
+
+def fetch_activity_ex(port: int, timeout: float = 1.5) -> tuple[dict | None, str | None]:
+    """SteamShine の状態の口を 127.0.0.1:<port> の https で読む。(応答, 読めなかった理由)。読めなければ応答は None（呼ぶ側が serverinfo へ戻る）。
+    自己署名の証明書なので検証を外す（loopback の固定の宛先に限る。転送ヘッダ・別の Host 名は付けない）。
+    軽くするため http.client・ssl.create_default_context() を使わない（http.client は email などを引き込んで約 1.8 MB、
+    create_default_context は OS の CA の束を読んで約 1 MB 余計に常駐する。実測は README）。
+    ソケットに ssl を直接かけ、HTTP/1.0 で 1 回だけ要求して閉じるまで読む（HTTP/1.0 なら相手は chunked にしない。来ても読める）。"""
+    sock = None
+    try:
+        import socket
+        import ssl
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        deadline = time.monotonic() + timeout
+        sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+        sock = ctx.wrap_socket(sock)
+        sock.sendall(f"GET {ACTIVITY_PATH} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n".encode())
+        buf = b""
+        while len(buf) < 80 * 1024:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None, "timeout"
+            sock.settimeout(left)
+            chunk = sock.recv(16384)
+            if not chunk:
+                break
+            buf += chunk
+        code, body = _http_body(buf)
+        return _check_activity(code, body[:64 * 1024]) if code else (None, "bad_http")
+    except (TimeoutError, OSError) as exc:   # つながらない・TLS の失敗・時間切れ（ssl.SSLError は OSError）
+        return None, "timeout" if isinstance(exc, TimeoutError) else "unreachable"
+    except Exception:   # noqa: BLE001 - 壊れた応答などもすべて「読めない」
+        return None, "error"
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:   # noqa: BLE001
+                pass
 
 
 def fetch_activity(port: int, timeout: float = 1.5) -> dict | None:
-    """SteamShine の状態の口を 127.0.0.1:<port> の https で読む。読めなければ None（呼ぶ側が serverinfo へ戻る）。
-    自己署名の証明書なので検証を外す（loopback の固定の宛先に限る。転送ヘッダ・別の Host 名は付けない）。ssl・http.client は読むときだけ import する。"""
-    conn = None
-    try:
-        import http.client
-        import ssl
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=timeout, context=ctx)
-        conn.request("GET", ACTIVITY_PATH, headers={"Accept": "application/json"})
-        resp = conn.getresponse()
-        return parse_activity(resp.status, resp.read(64 * 1024))
-    except Exception:   # noqa: BLE001 - 接続できない・TLS の失敗・時間切れ・壊れた応答はすべて「読めない」
-        return None
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:   # noqa: BLE001
-                pass
+    return fetch_activity_ex(port, timeout)[0]
 
 
 def activity_streaming(act: dict) -> bool:

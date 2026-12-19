@@ -53,6 +53,16 @@ class UnitContentTests(unittest.TestCase):
         mx = int(re.search(r"MemoryMax=(\d+)M", u).group(1))
         self.assertLess(hi, mx)
 
+    def test_unit_restart_mode_direct_and_prevent_exit_2(self):
+        """目的: unit の [Service] に RestartMode=direct（自動の再起動の途中で OnFailure を動かさない）と RestartPreventExitStatus=2（設定の誤りは繰り返さない）がある。
+          OnFailure は [Unit] に残る（StartLimit に達したときの recover）。
+        根拠: 2026-12-19 実機（systemd 261）: 失敗のたびに recover が動いた。設定の誤り（exit 2）を 5 秒ごとに再起動していた。"""
+        u = _unit_text()
+        service = u.split("[Service]", 1)[1].split("[Install]", 1)[0]
+        self.assertRegex(service, r"(?m)^RestartMode=direct$")
+        self.assertRegex(service, r"(?m)^RestartPreventExitStatus=2$")
+        self.assertRegex(u.split("[Service]", 1)[0], r"(?m)^OnFailure=controldeck-node-recover\.service$")
+
     def test_watchdog_longer_than_ping_gap(self):
         """目的: WatchdogSec が、代理の ping の間隔（WATCHDOG_USEC の 1/3）と輪・見張りの固まりの許容（20 秒）より十分長い。
         根拠: 2026-12-19 利用者の依頼（自己回復。ping が遅れて誤って止められない）。"""
