@@ -70,6 +70,30 @@ CONTROLDECK_ALLOW_FETCH=1 ./install.sh fetch <llama.cpp の zip の URL> <llama-
   `swap.hold_seconds`（既定 300 秒）・`swap.preload`・`swap.extra_yaml`（matrix で複数同時に載せる）・`models_dir`・`models`・`llama`・`game`（`ignore_app_ids`・`extra_game_patterns`・`fdinfo`）。
 - ControlDeck へ登録する値: URL（`https://<IP>:8791`）・鍵・証明書の sha256（固定）・`kind`（steamos-vulkan / steamos-rocm / linux-cuda）・`trust: home_lan`。
 
+## Ubuntu の推論 PC に入れる（0.3.0〜。profile=linux）
+SteamOS 以外の一般の Linux（Ubuntu・Debian・Fedora など）の推論 PC 向けの形。違いは「機械の性格」で、`profile`（`steamos` | `linux`）と `upstream.mode`（`llama-swap` | `controldeck`）の 2 つの設定で表す（CONTRACT.md 0 節）。
+install.sh は /etc/os-release の ID が `steamos` なら steamos、それ以外は linux を選ぶ（`--profile` で上書き）。
+
+| | profile=steamos（ゲーム用 PC） | profile=linux（推論 PC） |
+|---|---|---|
+| ゲーム・SteamShine の検出 | 入（ゲーム中は推論を止める） | 切（設定の `game.enabled`・`steamshine.enabled` で入にできる） |
+| kind | steamos-vulkan・steamos-rocm | linux-rocm（/opt/rocm のある AMD）・linux-vulkan・linux-cuda（install.sh が GPU と環境から案を出す） |
+| SteamOS 固有の話（steamos-readonly・atomic-update） | 出す | 出さない |
+
+**どちらの上流をいつ使うか**
+- **controldeck の中継（当面の推奨）**: 推論 PC で ControlDeck（既定 :8765）が Strata・Radiance（podman）・llama.cpp（ROCm）などのランタイムと GPU の取り合いを管理している間。
+  代理は llama-swap も llama-server も起こさず、`/v1/*` の決まった口だけを ControlDeck のゲートウェイ（`http://127.0.0.1:8765/api/v1/llm/v1`）へそのまま中継する。取得するものは無く、GPU を取り合わない。
+  入れ方: `install.sh install --upstream controldeck`（設定に `"profile":"linux","upstream":{"mode":"controldeck"}` が入る。`upstream.url` で宛先を変えられるが loopback の http だけ）。
+  ゲートウェイは loopback から鍵が要らない（ControlDeck の `gateway.py` の `_authorize`）ので上流の鍵は持たない。外への口（鍵・TLS・/health・/status・/diag・/control/*）は今までどおりで、依頼者の Authorization は上流へ渡さない。
+  `/control/models` は一覧と load（ゲートウェイの `/models/{m}/load`）だけ。登録・消去・解放は 409 `unsupported`（ControlDeck 側で行う）。
+- **llama-swap（従来の形）**: 将来、司令塔を Mac mini へ移して推論 PC が API サーバだけになったあと。代理が ROCm か Vulkan の llama.cpp を llama-swap 経由で動かす（取得の手順は `install.sh plan`）。
+  ControlDeck のランタイムが GPU を持っている間は使わない（取り合いになる）。
+
+**確かめた事実と推測**（2026-12-19）
+- 確かめた: ゲートウェイの口と loopback の認証の扱いは ControlDeck の `backend/app/models_mgmt/gateway.py` を読んだ。偽のゲートウェイでの中継・SSE・断り・/status は試験で確かめた。
+- 推測（Ubuntu の実機で未確認）: `ubuntu-rocm` を含む llama.cpp の配布ビルドがあるか（無ければ `-DGGML_HIP=ON -DAMDGPU_TARGETS=gfx1201` で作る。R9700 = gfx1201 は利用者の機械の情報）。
+  user の systemd（linger 有効）で電源の操作が polkit に通るか（断られたら今までどおり `power_failed`。sudo は使わない）。一覧は docs/ISSUES.md。
+
 ## 常駐の作り（芯と必要時起動・メモリ）
 - 芯は 1 本の selectors の輪（受付・TLS・中継・操作の処理の待ち）と見張りの 1 本だけ（接続ごとのスレッドは作らない）。http.server・http.client・dataclasses・pathlib・argparse を読まない（ssl・hashlib は要るときだけ）。起動の後に `gc.freeze()`（閾値は既定のまま＝ため込まない）。
 - 実測（2026-12-19・開発機の Ubuntu の python3.12・TLS あり・子なし）: 芯の常駐 **VmRSS 約 25 MB = RssAnon（代理だけが持つ分）約 12.5 MB ＋ RssFile（libpython・libssl・libcrypto の共有の頁）約 12.5 MB**。スレッド 2 本。

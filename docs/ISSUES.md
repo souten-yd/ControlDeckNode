@@ -14,3 +14,8 @@
 | 6 | 未確認 | SteamShine と同時に動かしたときの競合（口・unit・配信中の扱い・更新の同時実行） | 配信中に代理が推論を断る・止めるか。SteamShine の更新と代理の更新を重ねない |
 | 7 | 未確認 | 芯の常駐メモリが実機でも約 25 MB（RssAnon 約 12.5 MB）に収まるか | 実機で `packaging/measure_rss.py` |
 | 8 | 直した（2026-12-19・fix/steamshine-activity） | 実機（Steam Deck・SteamOS 3.9.5）で誰も接続していないのに reason=streaming になり、推論が始まらず /control/power も常に 409 になった。原因: SteamShine は起動確認と再接続のために headless の gamescope を常に待機させ、serverinfo の BUSY も切断後に残ることがある | SteamShine の状態の口（`/api/steamshine/v1/host/activity`）の `streaming.state` を正本にし、読めないときだけ serverinfo へ戻る。headless gamescope の条件は外した（試験 `test_idle_with_headless_gamescope_is_not_streaming`）。診断: 状態の口が読めず serverinfo に戻っている間も従来どおり動く。実機で状態の口つきの SteamShine を入れて通しで確かめるまでは未確認 |
+| 9 | 未確認 | Ubuntu 24.04（ROCm 7.2・R9700・user の systemd・linger 有効）で profile=linux・upstream.mode=controldeck が動くか。`install.sh install --upstream controldeck` が通り、`/v1/chat/completions`（SSE 含む）が :8765 のゲートウェイへ中継されるか | 実機で install → ControlDeck から登録 → 実モデルで chat。`/status` の `upstream.healthy` が true |
+| 10 | 未確認 | 推論 PC の電源操作（suspend・poweroff・reboot）が user の systemctl から通るか（polkit。ssh のログインの有無・デスクトップのセッションの有無で変わる見込み） | ControlDeck から各操作。断られたら power_failed が出るだけで、sudo・root は使わない。通らないなら利用者の判断で polkit の規則を検討 |
+| 11 | 未確認 | ControlDeck が止まっている・再起動中のときの controldeck 中継の見え方（`server_down` の 503 になるまで 10 秒前後。その間は 502） | ControlDeck を再起動して /status と ControlDeck 側のノードの扱い（次の候補へ回るか）を見る |
+| 12 | 未確認 | 将来 llama-swap の形に戻すとき、ROCm の llama.cpp（gfx1201）を代理の scope から動かせるか。ControlDeck のランタイムと GPU を取り合わないか | 司令塔が Mac へ移った後で。README「Ubuntu の推論 PC に入れる」 |
+| 13 | 未確認 | controldeck のとき、ゲームの検出を入にした機械で、ゲーム中に走っている依頼を代理が切っても ControlDeck 側の生成は続く（上流は止めない決まりのため） | 通常の推論 PC は検出が切なので影響なし。必要になったら ControlDeck 側へ中断を伝える口を相談 |

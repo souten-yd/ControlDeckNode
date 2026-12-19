@@ -379,6 +379,8 @@ def _cert(sd: str, runner=None) -> dict | None:
 
 def warnings_of(cfg: dict) -> list[str]:
     w = []
+    if cfg["upstream"].get("mode") == "controldeck":     # 推論の部品は ControlDeck のもの。llama-swap の警告は出さない
+        return [p for p in nodeagent.validate_config(cfg) if "SteamShine" in p]
     args = list(cfg["llama"].get("extra_args") or [])
     for m in cfg["models"].values():
         args += list(m.get("extra_args") or [])
@@ -411,6 +413,7 @@ def op_diag(req: dict, runner=None) -> dict:
         "lkg": read_text(os.path.join(sd, "lkg")) or None, "bad_versions": bad_versions(sd),
         "restarts": {**_starts(sd), "child": req.get("child_restarts") or [], "child_paused_until": req.get("child_paused_until") or 0},
         "child": st.get("server"),
+        "upstream": {**(st.get("upstream") or {}), "profile": (st.get("node") or {}).get("profile")},
         "gpu": {**(st.get("gpu") or {}), "temp_c": _gpu_temp()},
         "disk": [d for d in (_disk("~"), _disk(cfg["models_dir"]), _disk(sd)) if d],
         "memory": {"available_mb": mem.get("MemAvailable"), "total_mb": mem.get("MemTotal"), "unit": _cgroup_memory(),
@@ -421,7 +424,8 @@ def op_diag(req: dict, runner=None) -> dict:
         "clock": _clock(runner), "cert": _cert(sd, runner),
         "uptime_s": req.get("uptime_s"), "threads": req.get("threads"), "ops_running": req.get("ops_running"),
         "lkg_marked_this_run": req.get("lkg_marked"),
-        "warnings": warnings_of(cfg),
+        "warnings": warnings_of(cfg) + (["upstream.mode=controldeck ですが ControlDeck のゲートウェイの /v1/status が読めません（ControlDeck が止まっている・url が違う）"]
+                                         if cfg["upstream"].get("mode") == "controldeck" and (st.get("upstream") or {}).get("healthy") is False else []),
         "ops": nodeagent.ops_enabled(cfg),
     }
     return out(200, body)
