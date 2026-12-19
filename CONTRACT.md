@@ -37,6 +37,13 @@
   - `POST /pair`（窓が開いているときだけ。**閉じていれば 404**）: 本文 `{"code":"123456","client_name":"..."}`。比較は `hmac.compare_digest`。
     - 誤り: **403** `{"error":{"code":"bad_code",...}}`。同じ窓で **5 回**の誤りで窓を閉じる。同じ IP は 10 分に **8 回**の誤りで **429**。全体（IP を問わず）は 10 分に **20 回**の誤りでその窓を閉じる。
     - 正しい: 新しい鍵を作り、sha256 を「保留」で持つ（**ほかの機器の鍵は有効のまま**）。**200** `{"api_key","cert_sha256"(全長 64 桁の 16 進。TLS なしは空),"node_id","name","kind","profile","version","client_id","role"}`。鍵の値はこの応答で 1 度だけ。番号はこの時点で使用済み。
+    - 正しい応答には **`network`**（0.5.0〜）が付く: ControlDeck が「機械を追加」で必要な情報（Wake-on-LAN の MAC など）を手入力なしで入れられるよう、代理が**読むだけ**で集める（root を使わない・OS の設定を変えない・`ip -4 -o addr`・`ethtool <if>`・`busctl --system call org.freedesktop.login1 …` の読み取りと /sys）。
+      `interfaces`（物理の NIC ごと: `name`・`mac`・`ipv4`〔CIDR〕・`broadcast`・`carrier`〔つながっているか〕・`wired`〔/sys/class/net/<if>/wireless・phy80211 が無い〕・`speed`〔Mb/s・不明は null〕。仮想・lo・tailscale0 は含めない）・
+      `tailscale_ipv4`（tailscale0 の住所・無ければ null）・`wol`（NIC ごと: `wakeup`〔/sys/class/net/<if>/device/power/wakeup。enabled・disabled・unknown〕・`supports_wake_on`・`wake_on`〔ethtool の値。ethtool が無い・Wi-Fi は null〕・`magic`〔enabled・disabled・unsupported・unknown〕）・
+      `preferred_wake`（起こすのに使う NIC の推し: 有線でつながっている → 有線 → Wi-Fi の順で先頭を選び、使えそうなときだけ `{interface,mac,broadcast,wired,carrier}`。使えそうにないときは null）・
+      `wake_issue`（null か理由の符号: `no_nic`・`wifi_only`・`no_carrier`〔有線だがケーブルがつながっていない〕・`wol_unsupported`・`wakeup_disabled`・`unknown`〔wakeup も ethtool も分からない〕。MAC は null でも `interfaces` に残る）・
+      `power`（`can_suspend`・`can_poweroff`・`can_reboot`〔logind の CanSuspend 等: yes・no・challenge・na・unknown〕・`sleep_type`〔/sys/power/mem_sleep の [選ばれている値]。無ければ null〕）。
+      集められなかったとき（処理の失敗・時間切れ 12 秒）は鍵の発行は済んでいるので応答は 200 のまま `network: null`。**`GET /pair/info` には出さない**（ペアの前の相手に MAC を見せない）。`/diag` の `network` には同じ形で出す。
   - `POST /pair/confirm`（`Authorization: Bearer <新しい鍵>`）: 保留の機器を本採用にする（鍵の一覧へ加わり、ディスクへ書く）→ **204**。窓を閉じる。保留は窓の期限（10 分）で消える。保留の鍵では confirm 以外の口は使えない。保留が無い・鍵が違うは 401。
 - **監査**（`audit.jsonl`）: `pair_open`（`role`）・`pair_fail`（`attempts`・`closed`）・`pair_ok`（`client_id`・`role`・`client_name`）・`pair_confirm`・`primary_changed`・`client_revoke`。**鍵・番号の値は出さない**。出来事 `paired`（`client_id`・`role`）。
 - **手元の操作口**: 芯は `$XDG_RUNTIME_DIR/controldeck-node/ctl.sock`（無ければ `<state_dir>/run/ctl.sock`。設定 `ctl_sock` で変えられる。0600・フォルダ 0700・unix socket。動いている別の代理の口は奪わない）で、**決まった要求だけ**を受ける（1 行の JSON・1 KB まで）:
@@ -147,6 +154,16 @@ ControlDeck は busy のノードへ振らず、開始前の 503（`X-Node-Busy`
 | `POST /control/models/load` | `{"model"}` | 202（読み込みは裏で） | 404・503 busy |
 | `POST /control/models/unload` | なし | 200（全部外す） | 503 `server_down` |
 
+### 2.2 モデルごとのランタイム（0.5.0〜）
+設定の `models` の項目に `runtime`（`"llama.cpp"` が既定・`"strata"`）。`GET /control/models` の各項目・`GET /v1/models` の各項目・`/status` の `server.runtimes`（別名 → runtime）・`/diag` の `model_runtimes` に出る（strata は `size_mb`・`quant`・`ngl`・`fits_vram` が null・`parallel` は 1・`ctx` は `--max-context`〔無ければ 0〕）。
+- `llama.cpp`: 従来どおり（`file`・`ctx`・`parallel`・`ngl`・`extra_args`）。
+- `strata`: 既定の形は `control`（Strata の components/control/<版> の絶対パス）と `run_config`（run config の JSON の絶対パス）。代理が `exe=<control>/python/bin/python3`・`args=serve/server.py --engine strata --config <run_config> --host 127.0.0.1 --no-api-key --offline`（＋任意の `args`）・`cwd=<control>`・`env PYTHONPATH=<control>` を組み、`port_arg`（既定 `--port`。設定 `strata.port_arg` か項目ごと）と llama-swap の `${PORT}` を足す。STRATA_* の env は run config の JSON の中で渡る。
+  control を使わず `exe`（絶対パス・PATH から探さない）・`args`・`cwd`（任意）を直に書く形も可。`env` は名前が `STRATA_`・`HIP_`・`ROCR_`・`HSA_`・`ROCM_`・`AMD_`・`MIOPEN_`・`GPU_` で始まる物と、値が cwd と同じ `PYTHONPATH` だけ（ほかは断る）。
+  **shell を通さない**: 値（exe・args・env・cwd・port_arg）に空白・引用符・バッククォート・バックスラッシュ・改行・制御文字・`$` があればその項目ごと断る（`/diag` の warnings に出る）。`--no-api-key` は `--host 127.0.0.1` のときだけ許す。args に port_arg を書くのは断る。
+  llama-swap の設定は `cmd`（空白区切り）・`proxy: http://127.0.0.1:${PORT}`・`checkEndpoint: /health`・`env`（NAME=VALUE の並び）。cwd は `/usr/bin/env -C <cwd>`（exec で置き換わり pid はそのまま）。
+  部品の確認（not_installed の判定）: exe が実行でき、args と run_config の JSON の中の `/` で始まる値（--pack・--native・--ple-gguf・tokenizer・mmproj など）が在ること。足りない物は `server.missing` に `strata:<別名>`（ほかに使えるモデルがあれば止めず `/diag` の warnings だけ）。strata だけの設定では `llama-server` は要らない。
+  明け渡し（2.1 節）は子孫をたどって止めるので、strata の control（Python）の下のエンジン（別のプロセスグループ）も止まる。
+
 `upstream.mode=controldeck` のときの `/control/models`: `GET` は `{"models":[{"id","loaded","source":"controldeck"}],"disk":null,"vram_total_mb"}`、`load` はゲートウェイの `/models/{m}/load` へ頼む（202。名前は英数字と `._:-`）、
 `add`・`remove`・`unload` は **409 `unsupported`**（`{"error":{"type":"refused","code":"unsupported"}}`。モデルの登録・消去・解放は ControlDeck 側の仕事）。`refusal_codes` に `unsupported` を足した。
 
@@ -158,7 +175,7 @@ ControlDeck は busy のノードへ振らず、開始前の 503（`X-Node-Busy`
 `version`・`current`・`previous`・`lkg`（最後に正常だった版）・`bad_versions`（ループで戻した版）・
 `restarts`（`starts_24h`・`crashes_24h`・`recent`・`child`〔子の起こし直しの時刻と理由〕・`child_paused_until`）・`child`（`/status` の server）・
 `gpu`（`/status` の gpu＋`temp_c`）・`disk`（ホーム・models_dir・状態の空き）・`memory`（`available_mb`・`total_mb`・`unit`〔cgroup の current・high・max〕・`core_rss_kb`・`ops_rss_kb`）・
-`parts`（起きている部品と RSS: `core`〔常に〕・`ops`〔診断の処理〕・`llama-swap`・`llama-server`〔モデルごと〕）・
+`parts`（起きている部品と RSS: `core`〔常に〕・`ops`〔診断の処理〕・`llama-swap`・`llama-server`・strata の exe 名〔モデルごと〕）・`model_runtimes`（2.2 節）・`network`（1.1 節のペアの `network` と同じ形）・
 `gaming`・`busy`・`reason`・`game`・`errors`（`last_error`・`recent`〔最近の異常の出来事〕・`update`〔最後の更新の記録〕・`recovery`〔guard.sh の最後の記録 recovery.json。`event`・`reason`・`trial`・`detail`〕）・
 `stream_source`（配信の判定の出どころ: `judged_by` は `activity`〔SteamShine の状態の口〕・`serverinfo`・`proc`〔/proc のゲーム検出〕・`none`〔SteamShine が動いていない・見ていない〕、`steamshine_running`、
 `activity` と `serverinfo` それぞれの `last_try_at`・`last_ok_at`〔最後に読めた時刻〕・`last_error`〔読めなかった理由の符号: `http_<コード>`・`bad_json`・`bad_schema`・`bad_http`・`timeout`・`unreachable`・`error`〕）・

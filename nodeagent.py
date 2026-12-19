@@ -34,7 +34,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gamedetect  # noqa: E402
 
-__version__ = "0.4.1"  # 版の置き場はここ 1 か所（packaging/package.py と Release のタグ v<版> がこれを読む）
+__version__ = "0.5.0"  # 版の置き場はここ 1 か所（packaging/package.py と Release のタグ v<版> がこれを読む）
 def _installed_version() -> str:
     """版のフォルダの VERSION（パッケージが書く。開発用の版 <版>-dev.<時刻> もここ）。無ければ __version__。"""
     try:
@@ -126,8 +126,11 @@ DEFAULTS: dict = {
     # mmap で読む（--no-mmap・--mlock は既定で使わない。RAM に全部載せない）
     "llama": {"binary": "~/controldeck-node/llama.cpp/build/bin/llama-server", "parallel": 2, "ctx": 16384, "ngl": 99,
               "extra_args": []},
+    # strata（llama.cpp 以外のランタイム）。models の項目に "runtime": "strata" を書くと llama-swap の cmd を strata の形で作る（CONTRACT.md 2.2 節）
+    "strata": {"port_arg": "--port"},            # 口を渡す引数の名前（実機で確かめて直す）。代理が port_arg と ${PORT} を足す
     "models_dir": "~/controldeck-node/models",   # *.gguf は全部「置いてあるモデル」（別名はファイル名）
-    "models": {},                                # 別名 → {"file", "ctx", "parallel", "ngl", "extra_args"}（上書き）
+    # 別名 → llama.cpp: {"file", "ctx", "parallel", "ngl", "extra_args"}（上書き）／ strata: {"runtime": "strata", "exe", "args", "env", "cwd"?, "port_arg"?}
+    "models": {},
 }
 
 
@@ -277,11 +280,160 @@ def validate_config(cfg: dict) -> list[str]:
     return problems
 
 
+RUNTIMES = ("llama.cpp", "strata")
+STRATA_ENV_RE = re.compile(r"^(STRATA|HIP|ROCR|HSA|ROCM|AMD|MIOPEN|GPU)_[A-Z0-9_]*$")     # strata に渡してよい環境変数の名前（ほかは断る）
+_UNSAFE_RE = re.compile(r"[\x00-\x20\x7f\"'`\\$]")        # 空白・改行・制御文字・引用符・バッククォート・バックスラッシュ・$（llama-swap の ${} 展開）
+
+
+def model_runtime(m: dict) -> str:
+    return str(m.get("runtime") or "llama.cpp")
+
+
+def _safe(v) -> bool:
+    return isinstance(v, str) and v != "" and not _UNSAFE_RE.search(v)
+
+
+def strata_spec(cfg: dict, m: dict) -> tuple[dict | None, list[str]]:
+    """strata の項目を検めて {exe, args, env, cwd, port_arg, ctx, run_config} にする。shell を通さないので、空白・引用符・改行・$ を含む値は断る。
+    既定の形は control（Strata の components/control/<版> の絶対パス）と run_config（JSON の絶対パス）で、代理が
+    exe=<control>/python/bin/python3・args=serve/server.py --engine strata --config <run_config> --host 127.0.0.1 --no-api-key --offline・cwd=<control>・env PYTHONPATH=<control> を組む
+    （実機の確認 2026-12-19: エンジンを直接でなく control の Python サーバーを起こす）。control が無いときは exe（絶対パス）・args を直に書ける。
+    exe・cwd は設定に書かれた絶対パスだけ（PATH から探さない）。env の名前は STRATA_* HIP_* ROCR_* HSA_* ほかの許す接頭辞と、値が cwd と同じ PYTHONPATH だけ。
+    --no-api-key は待ち受けが 127.0.0.1 のときだけ許す。"""
+    probs: list[str] = []
+    control = m.get("control")
+    run_config = ""
+    cwd = m.get("cwd")
+    if control:
+        control = os.path.expanduser(str(control))
+        run_config = os.path.expanduser(str(m.get("run_config") or ""))
+        if not (os.path.isabs(control) and _safe(control)):
+            probs.append("control は空白・引用符のない絶対パスです")
+        if not (os.path.isabs(run_config) and _safe(run_config)):
+            probs.append("run_config は空白・引用符のない絶対パス（JSON）です")
+        exe = os.path.join(control, "python", "bin", "python3")
+        cwd = control
+    else:
+        exe = os.path.expanduser(str(m.get("exe") or ""))
+        if not (os.path.isabs(exe) and _safe(exe)):
+            probs.append("exe は空白・引用符のない絶対パス（設定に書いた物だけ。PATH からは探さない）")
+    raw = m.get("args", [])
+    args = raw.split() if isinstance(raw, str) else raw
+    if not isinstance(args, list) or not all(isinstance(a, (str, int, float)) and not isinstance(a, bool) for a in args):
+        probs.append("args は文字列の並びです")
+        args = []
+    args = [str(a) for a in args]
+    if [a for a in args if not _safe(a)]:
+        probs.append("args に空白・引用符・改行・バックスラッシュ・$ を含む値があります（shell を通さないので断ります）")
+    port_arg = str(m.get("port_arg") or cfg.get("strata", {}).get("port_arg") or "--port")
+    if not (port_arg.startswith("-") and _safe(port_arg)):
+        probs.append("port_arg は - で始まる空白のない文字列です")
+    elif any(a == port_arg or a.startswith(port_arg + "=") for a in args):
+        probs.append(f"args に {port_arg} を書かないでください（代理が足します）")
+    if control:
+        if any(a == "--host" or a.startswith("--host=") for a in args):
+            probs.append("control の形では --host は代理が 127.0.0.1 を渡します（args に書かない）")
+        args = ["serve/server.py", "--engine", "strata", "--config", run_config, "--host", "127.0.0.1", "--no-api-key", "--offline"] + args
+    elif "--no-api-key" in args:
+        hosts = [args[i + 1] for i, a in enumerate(args[:-1]) if a == "--host"] + [a[7:] for a in args if a.startswith("--host=")]
+        if hosts != ["127.0.0.1"]:
+            probs.append("--no-api-key は --host 127.0.0.1 のときだけ許します")
+    env_raw = m.get("env") or {}
+    if isinstance(env_raw, list):
+        try:
+            env_raw = dict(str(e).split("=", 1) for e in env_raw)
+        except ValueError:
+            probs.append("env は NAME=VALUE の並びか辞書です")
+            env_raw = {}
+    env: list[str] = []
+    if not isinstance(env_raw, dict):
+        probs.append("env は辞書です")
+        env_raw = {}
+    if control:
+        env_raw = {**env_raw, "PYTHONPATH": control}
+    if cwd:
+        cwd = os.path.expanduser(str(cwd))
+        if not (os.path.isabs(cwd) and _safe(cwd)):
+            probs.append("cwd は空白・引用符のない絶対パスです")
+    for k, v in env_raw.items():
+        if k == "PYTHONPATH":
+            if not cwd or str(v) != cwd:
+                probs.append("env PYTHONPATH は値が cwd（control のフォルダ）と同じときだけ許します")
+            else:
+                env.append(f"PYTHONPATH={v}")
+        elif not STRATA_ENV_RE.match(str(k)):
+            probs.append(f"env {str(k)[:40]} は許す名前（STRATA_・HIP_・ROCR_・HSA_ など）ではありません")
+        elif isinstance(v, bool) or not isinstance(v, (str, int, float)) or not _safe(str(v)):
+            probs.append(f"env {k} の値は空白・引用符・改行・$ のない文字列か数です")
+        else:
+            env.append(f"{k}={v}")
+    ctx = 0
+    for i, a in enumerate(args[:-1]):
+        if a == "--max-context" and args[i + 1].isdigit():
+            ctx = int(args[i + 1])
+    if probs:
+        return None, probs
+    return {"exe": exe, "args": args, "env": env, "cwd": cwd or "", "port_arg": port_arg, "ctx": ctx, "run_config": run_config}, []
+
+
+def _json_paths(o, out: list[str], depth: int = 0) -> None:
+    """JSON の中の絶対パスの形の文字列（/ で始まる）を集める（読むだけ）。"""
+    if depth > 12:
+        return
+    if isinstance(o, str):
+        if o.startswith("/"):
+            out.append(o)
+    elif isinstance(o, dict):
+        for v in o.values():
+            _json_paths(v, out, depth + 1)
+    elif isinstance(o, list):
+        for v in o:
+            _json_paths(v, out, depth + 1)
+
+
+def strata_missing(spec: dict) -> list[str]:
+    """strata の部品で置かれていない物。exe（実行できること）と、args の中の絶対パスの値（--pack・--native・--ple-gguf など。--opt=/path の形も）、
+    run_config の JSON の中の絶対パスの値（native・pack・expert-profile・tokenizer・mmproj など。JSON は読むだけ）。"""
+    miss = [] if os.access(spec["exe"], os.X_OK) else [spec["exe"]]
+    paths = []
+    for a in spec["args"]:
+        paths.append(a.split("=", 1)[1] if a.startswith("-") and "=" in a else a)
+    if spec.get("run_config"):
+        rc = spec["run_config"]
+        try:
+            with open(rc, encoding="utf-8") as f:
+                data = json.loads(f.read(1 << 20))
+            _json_paths(data, paths)
+        except OSError:
+            miss.append(rc)
+        except ValueError:
+            miss.append(rc + "（JSON として読めない）")
+    seen = set(miss)
+    for v in paths:
+        if v.startswith("/") and v not in seen and not os.path.exists(v):
+            seen.add(v)
+            miss.append(v)
+    if spec["cwd"] and not os.path.isdir(spec["cwd"]):
+        miss.append(spec["cwd"])
+    return miss
+
+
+def strata_models(cfg: dict) -> dict[str, dict]:
+    """設定の strata の項目ぜんぶ。別名 → {spec, problems, missing}（使えるのは problems も missing も空の物）。"""
+    out: dict[str, dict] = {}
+    for alias, m in cfg["models"].items():
+        if model_runtime(m) == "strata":
+            spec, probs = strata_spec(cfg, m)
+            out[alias] = {"spec": spec, "problems": probs, "missing": strata_missing(spec) if spec else []}
+    return out
+
+
 def available_models(cfg: dict) -> dict[str, dict]:
-    """置いてあるモデル。別名 → {file, ctx, parallel, extra_args}。models_dir の *.gguf（別名はファイル名）と設定の models。"""
+    """置いてあるモデル。別名 → {runtime, file, ctx, parallel, extra_args}。models_dir の *.gguf（別名はファイル名・llama.cpp）と設定の models。
+    strata の項目は部品（exe と args の中のパス）が揃い、値が安全なときだけ入る（file は exe のパス）。"""
     out: dict[str, dict] = {}
     d = os.path.expanduser(cfg["models_dir"])
-    base = {"ctx": cfg["llama"]["ctx"], "parallel": cfg["llama"]["parallel"], "extra_args": []}
+    base = {"runtime": "llama.cpp", "ctx": cfg["llama"]["ctx"], "parallel": cfg["llama"]["parallel"], "extra_args": []}
     try:
         names = sorted(n for n in os.listdir(d) if n.endswith(".gguf"))
     except OSError:
@@ -289,20 +441,40 @@ def available_models(cfg: dict) -> dict[str, dict]:
     for n in names:
         out[n[:-5]] = {**base, "file": os.path.join(d, n)}
     for alias, m in cfg["models"].items():
+        rt = model_runtime(m)
+        if rt == "strata":
+            out.pop(alias, None)         # 同じ名前の *.gguf が llama.cpp で黙って代わりに動かないように
+            spec, probs = strata_spec(cfg, m)
+            if spec and not strata_missing(spec):
+                out[alias] = {"runtime": "strata", "file": spec["exe"], "ctx": spec["ctx"], "parallel": 1, "extra_args": [], "strata": spec}
+            continue
+        if rt != "llama.cpp":
+            continue
         f = os.path.expanduser(m.get("file", "")) if m.get("file") else ""
         if f and not os.path.isabs(f):
             f = os.path.join(d, f)
         if f and os.path.exists(f):
-            out[alias] = {**base, **m, "file": f}
+            out[alias] = {**base, **m, "runtime": "llama.cpp", "file": f}
     return out
 
 
 def swap_yaml(cfg: dict) -> str:
-    """llama-swap の設定（models の cmd は ${PORT} を llama-swap が割り当てる）。ttl で使われないモデルを外す（VRAM と RAM を返す）。"""
+    """llama-swap の設定（models の cmd は ${PORT} を llama-swap が割り当てる）。ttl で使われないモデルを外す（VRAM と RAM を返す）。
+    strata は cmd に exe・args・port_arg ${PORT} を空白区切りで並べる（値は strata_spec が安全な物だけ通すので引用なし・shell なし）。環境変数は model の env（NAME=VALUE の並び）、
+    cwd は env -C で渡す（exec で置き換わるので llama-swap の見る pid は strata のまま）。健康確認は /health・proxy は 127.0.0.1:${PORT}。"""
     ll = cfg["llama"]
     lines = ["healthCheckTimeout: %d" % int(cfg["start_timeout"]), "startPort: %d" % int(cfg["swap"]["start_port"]), "models:"]
     ttl = int(cfg["swap"]["ttl"] or 0)
     for alias, m in available_models(cfg).items():
+        if m["runtime"] == "strata":
+            sp = m["strata"]
+            port = sp["port_arg"] + "${PORT}" if sp["port_arg"].endswith("=") else None
+            cmd = ([] if not sp["cwd"] else ["/usr/bin/env", "-C", sp["cwd"]]) + [sp["exe"], *sp["args"], *([port] if port else [sp["port_arg"], "${PORT}"])]
+            lines += [f'  {json.dumps(alias)}:', f"    ttl: {ttl}", "    cmd: |", "      " + " ".join(cmd),
+                      '    proxy: "http://127.0.0.1:${PORT}"', "    checkEndpoint: /health"]
+            if sp["env"]:
+                lines += ["    env:"] + [f"      - {json.dumps(e)}" for e in sp["env"]]
+            continue
         cmd = [os.path.expanduser(ll["binary"]), "--host", "127.0.0.1", "--port", "${PORT}", "-m", m["file"],
                "--parallel", str(m["parallel"]), "-c", str(m["ctx"]), "-ngl", str(m.get("ngl", ll["ngl"])), "--alias", alias, "--metrics",
                *ll["extra_args"], *m["extra_args"]]
@@ -1066,12 +1238,15 @@ class Supervisor:
         at, cur = self._missing
         if now - at >= 10:
             cur = []
+            av, st = available_models(self.cfg), strata_models(self.cfg)
+            llama_any = any(m["runtime"] == "llama.cpp" for m in av.values())
             if not os.access(os.path.expanduser(self.cfg["swap"]["binary"]), os.X_OK):
                 cur.append("llama-swap")
-            if not os.access(os.path.expanduser(self.cfg["llama"]["binary"]), os.X_OK):
+            if (llama_any or not st) and not os.access(os.path.expanduser(self.cfg["llama"]["binary"]), os.X_OK):     # strata だけなら llama-server は要らない
                 cur.append("llama-server")
-            if not available_models(self.cfg):
+            if not av:
                 cur.append("models")
+                cur += [f"strata:{a}" for a, v in st.items() if v["problems"] or v["missing"]]
             self._missing = (now, cur)
         return cur
 
@@ -1316,6 +1491,7 @@ class Supervisor:
             "gpu": gpu,
             "server": {"state": self.server_state, "pid": self.proc.pid if self.proc else None,
                        "loaded": list(self.loaded), "available": list(self.cd_available) if self.cd else sorted(avail),
+                       "runtimes": {} if self.cd else {a: avail[a]["runtime"] for a in sorted(avail)},
                        "slots": self.slots,
                        "missing": list(self._missing[1]) if self.server_state == "not_installed" else [],
                        "last_error": self.last_error},
@@ -1420,7 +1596,7 @@ def busy_body(sup: Supervisor) -> dict:
 class Conn:
     __slots__ = ("sock", "peer", "state", "inbuf", "out", "method", "target", "path", "query", "headers", "need", "body", "file",
                  "deadline", "up", "up_out", "token", "started", "close_after", "switching", "op", "op_buf", "op_deadline", "op_name",
-                 "paused", "client", "cid")
+                 "paused", "client", "cid", "op_extra")
 
     def __init__(self, sock, peer: str, tls: bool) -> None:
         self.sock, self.peer = sock, peer
@@ -1445,6 +1621,7 @@ class Conn:
         self.paused = False
         self.client: dict | None = None
         self.cid = ""
+        self.op_extra: tuple | None = None       # (ペアの応答の本体, 見出し)。操作の結果を network として足して返す
 
 
 class AgentServer:
@@ -1797,10 +1974,11 @@ class AgentServer:
             pair.code = None                                 # 番号は使用済み（保留の鍵は窓の期限まで有効）
             audit(self.cfg, "pair_ok", "ok", c.peer, client_id=pair.pending["id"], role=pair.role, client_name=name)
             n = self.cfg
-            return self._respond(c, 200, {"api_key": key, "cert_sha256": self.cert_sha256, "node_id": n["node_id"], "name": n["node_id"],
+            base = {"api_key": key, "cert_sha256": self.cert_sha256, "node_id": n["node_id"], "name": n["node_id"],
                                           "kind": n["kind"], "profile": n["profile"], "version": VERSION,
-                                          "client_id": pair.pending["id"], "role": pair.role},
-                                 {"Cache-Control": "no-store"})
+                    "client_id": pair.pending["id"], "role": pair.role}
+            # 登録に要る情報（MAC・住所・WoL の見込み・電源の可否）を読むだけで集めて足す。ペアの前の /pair/info には出さない
+            return self._start_op(c, "netinfo", {}, extra=(base, {"Cache-Control": "no-store"}))
         self._respond(c, 404, notfound)
 
     # ---- 機器の鍵の一覧の操作（手元の ctl・primary からの遠隔の /control/clients が共通で使う）
@@ -2296,21 +2474,30 @@ class AgentServer:
             return self._busy_503(c)
         loaded = set(self.sup.loaded)
         data = [{"id": a, "object": "model", "owned_by": self.cfg["node_id"], "loaded": a in loaded,
-                 "ctx": m["ctx"], "parallel": m["parallel"]} for a, m in available_models(self.cfg).items()]
+                 "ctx": m["ctx"], "parallel": m["parallel"], "runtime": m["runtime"]} for a, m in available_models(self.cfg).items()]
         self._respond(c, 200, {"object": "list", "data": data})
 
     # ---- 必要時起動の操作
-    def _start_op(self, c: Conn, op: str, payload: dict) -> None:
+    def _respond_op(self, c: Conn, code: int, body: dict, headers: dict | None = None) -> None:
+        """操作の結果を返す。ペアの応答（op_extra）は、操作が失敗しても本体を 200 で返し network だけ null にする（鍵は発行済み）。"""
+        if c.op_extra is not None:
+            base, hdr = c.op_extra
+            c.op_extra = None
+            return self._respond(c, 200, {**base, "network": body if code < 300 else None}, hdr)
+        self._respond(c, code, body, headers)
+
+    def _start_op(self, c: Conn, op: str, payload: dict, extra: tuple | None = None) -> None:
+        c.op_extra = extra
         if self.ops_running >= OPS_MAX:
-            return self._respond(c, 429, {"error": {"message": "ほかの操作の処理中です", "type": "busy", "code": "ops_busy"}},
-                                 {"Retry-After": "5"})
+            return self._respond_op(c, 429, {"error": {"message": "ほかの操作の処理中です", "type": "busy", "code": "ops_busy"}},
+                                    {"Retry-After": "5"})
         try:
             proc = start_op_process(self.cfg, op, {**payload, "peer": c.peer})
         except OSError as exc:
-            return self._respond(c, 500, {"error": {"message": f"操作の処理を起こせません: {exc.__class__.__name__}", "type": "internal"}})
+            return self._respond_op(c, 500, {"error": {"message": f"操作の処理を起こせません: {exc.__class__.__name__}", "type": "internal"}})
         self.ops_running += 1
         c.op, c.op_name, c.state = proc, op, "op"
-        c.op_deadline = time.monotonic() + (120 if op in ("update", "models_list") else 30)
+        c.op_deadline = time.monotonic() + (120 if op in ("update", "models_list") else 12 if op == "netinfo" else 30)
         os.set_blocking(proc.stdout.fileno(), False)
         self.sel.register(proc.stdout, selectors.EVENT_READ, ("op", c))
         self._set(c.sock, ("client", c), True, False)
@@ -2326,7 +2513,7 @@ class AgentServer:
             c.op_buf += chunk
             if len(c.op_buf) > 2 * 1024 * 1024:
                 self._end_op(c, kill=True)
-                self._respond(c, 500, {"error": {"message": "操作の応答が大きすぎます", "type": "internal"}})
+                self._respond_op(c, 500, {"error": {"message": "操作の応答が大きすぎます", "type": "internal"}})
             return
         op = c.op_name
         self._end_op(c)
@@ -2335,6 +2522,8 @@ class AgentServer:
             code, body = int(res.get("code", 500)), res.get("body") or {}
         except (ValueError, TypeError):
             code, body = 500, {"error": {"message": "操作の処理が失敗しました", "type": "internal"}}
+        if c.op_extra is not None:
+            return self._respond_op(c, code, body)
         if code < 300 and res.get("reload_models"):
             fresh = load_config(self.cfg["_config_path"])
             self.cfg["models"] = fresh["models"]
@@ -2514,7 +2703,7 @@ class AgentServer:
                     continue
             if c.op is not None and now > c.op_deadline:
                 self._end_op(c, kill=True)
-                self._respond(c, 504, {"error": {"message": "操作の処理が時間内に終わりませんでした", "type": "timeout"}})
+                self._respond_op(c, 504, {"error": {"message": "操作の処理が時間内に終わりませんでした", "type": "timeout"}})
                 continue
             if now > c.deadline:
                 if c.state == "proxy" and c.up is not None and not c.started:

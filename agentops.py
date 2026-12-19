@@ -311,12 +311,13 @@ def _meminfo() -> dict:
     return out_
 
 
-def _parts(status: dict, rss_core: int | None) -> list[dict]:
+def _parts(status: dict, rss_core: int | None, cfg: dict | None = None) -> list[dict]:
     """起きている部品とそれぞれの RSS（芯・操作の処理・llama-swap・llama-server）。"""
     import gamedetect
 
     parts = [{"name": "core", "pid": os.getppid(), "rss_kb": rss_core, "always": True},
              {"name": "ops", "pid": os.getpid(), "rss_kb": nodeagent.rss_kb(), "always": False}]
+    cfg = cfg or {"models": {}}
     procs = gamedetect.scan_processes("/proc")
     by_pid = {p.pid: p for p in procs}
     core = os.getppid()
@@ -329,8 +330,13 @@ def _parts(status: dict, rss_core: int | None) -> list[dict]:
             cur, n = (by_pid[cur].ppid if cur in by_pid else 0), n + 1
         return False
 
+    names = ("llama-swap", "llama-server")
+    strata_comms = set()
+    for v in nodeagent.strata_models(cfg).values():
+        if v["spec"]:
+            strata_comms.add(os.path.basename(v["spec"]["exe"])[:15])     # comm は 15 文字まで
     for p in procs:
-        if p.comm in ("llama-swap", "llama-server") and p.state != "Z" and mine(p):
+        if (p.comm in names or p.comm in strata_comms) and p.state != "Z" and mine(p):
             model = ""
             if "--alias" in p.argv:
                 i = p.argv.index("--alias")
@@ -384,6 +390,16 @@ def warnings_of(cfg: dict) -> list[str]:
     args = list(cfg["llama"].get("extra_args") or [])
     for m in cfg["models"].values():
         args += list(m.get("extra_args") or [])
+    for m in cfg["models"].values():
+        args += [str(a) for a in (m.get("args") or [])] if isinstance(m.get("args"), list) else []
+    for alias, v in nodeagent.strata_models(cfg).items():
+        if v["problems"]:
+            w.append(f"strata のモデル {alias} の設定が断られました: " + " / ".join(v["problems"]))
+        elif v["missing"]:
+            w.append(f"strata のモデル {alias} の部品が置かれていません: " + ", ".join(v["missing"][:5]))
+    for alias, m in cfg["models"].items():
+        if nodeagent.model_runtime(m) not in nodeagent.RUNTIMES:
+            w.append(f"モデル {alias} の runtime が分かりません（{' か '.join(nodeagent.RUNTIMES)}）")
     if "--mlock" in args:
         w.append("--mlock が指定されています（モデルを RAM に固定し、ゲームのメモリを奪います）")
     if "--no-mmap" in args:
@@ -405,6 +421,13 @@ def _json_file(path: str):
     except ValueError:
         return None
     return v if isinstance(v, dict) else None
+
+
+def _safe_network(runner) -> dict | None:
+    try:
+        return collect_network("/sys", runner)
+    except Exception:  # noqa: BLE001 - 診断は他の項目を道連れにしない
+        return None
 
 
 def op_diag(req: dict, runner=None) -> dict:
@@ -431,7 +454,9 @@ def op_diag(req: dict, runner=None) -> dict:
         "disk": [d for d in (_disk("~"), _disk(cfg["models_dir"]), _disk(sd)) if d],
         "memory": {"available_mb": mem.get("MemAvailable"), "total_mb": mem.get("MemTotal"), "unit": _cgroup_memory(),
                    "core_rss_kb": req.get("rss_core_kb"), "ops_rss_kb": nodeagent.rss_kb()},
-        "parts": _parts(st, req.get("rss_core_kb")),
+        "parts": _parts(st, req.get("rss_core_kb"), cfg),
+        "network": _safe_network(runner),
+        "model_runtimes": {a: m["runtime"] for a, m in nodeagent.available_models(cfg).items()},
         "gaming": st.get("reason") in ("gaming", "streaming"), "busy": st.get("busy"), "reason": st.get("reason"), "game": st.get("game"),
         "errors": {"last_error": (st.get("server") or {}).get("last_error"), "recent": abnormal, "update": update or None,
                    "recovery": _json_file(os.path.join(sd, "recovery.json"))},
@@ -449,6 +474,119 @@ def op_diag(req: dict, runner=None) -> dict:
         "ops": nodeagent.ops_enabled(cfg),
     }
     return out(200, body)
+
+
+# ---------------------------------------------------------------- ネットワークの情報（ペアの応答の network・/diag の network。読むだけ・root なし・OS の設定を変えない）
+def _sysread(path: str) -> str | None:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def _ip_addrs(runner) -> dict[str, tuple[str, str | None]]:
+    """`ip -4 -o addr show` から {if: (CIDR, broadcast)}。ip が無ければ空。"""
+    out: dict[str, tuple[str, str | None]] = {}
+    try:
+        r = runner(["ip", "-4", "-o", "addr", "show"], 3)
+    except Exception:  # noqa: BLE001
+        return out
+    for line in (r.stdout or "").splitlines():
+        t = line.split()
+        if len(t) >= 4 and t[2] == "inet" and t[1] not in out:
+            brd = t[t.index("brd") + 1] if "brd" in t and t.index("brd") + 1 < len(t) else None
+            out[t[1]] = (t[3], brd)
+    return out
+
+
+def _ethtool_wol(name: str, runner) -> dict:
+    """ethtool <if> の Supports Wake-on・Wake-on。ethtool が無い・読めないなら unknown。magic は g（magic packet）の有無。"""
+    res = {"supports": None, "wake_on": None, "magic": "unknown"}
+    try:
+        r = runner(["ethtool", name], 3)
+    except Exception:  # noqa: BLE001
+        return res
+    for line in (r.stdout or "").splitlines():
+        k, _, v = line.strip().partition(":")
+        if k == "Supports Wake-on":
+            res["supports"] = v.strip()
+        elif k == "Wake-on":
+            res["wake_on"] = v.strip()
+    if res["supports"] is not None:
+        res["magic"] = "unsupported" if "g" not in res["supports"] else ("enabled" if "g" in (res["wake_on"] or "") else "disabled")
+    return res
+
+
+def _login1(method: str, runner) -> str:
+    try:
+        r = runner(["busctl", "--system", "call", "org.freedesktop.login1", "/org/freedesktop/login1",
+                    "org.freedesktop.login1.Manager", method], 3)
+    except Exception:  # noqa: BLE001
+        return "unknown"
+    t = (r.stdout or "").split('"')
+    return t[1] if getattr(r, "returncode", 1) == 0 and len(t) >= 3 and t[1] in ("yes", "no", "challenge", "na") else "unknown"
+
+
+def collect_network(sys_root: str = "/sys", runner=None) -> dict:
+    """物理の NIC ごとの name・mac・ipv4・broadcast・carrier・wired・speed、tailscale の住所、Wake-on-LAN の見込み、起こすのに使う NIC の推し、電源の可否。
+    推しは「有線でつながっている → 有線 → Wi-Fi」の順で選び、Wi-Fi だけ・つながっていない・WoL が切のときは null と wake_issue の符号を返す（interfaces に mac は残る）。"""
+    runner = runner or run
+    net = os.path.join(sys_root, "class", "net")
+    try:
+        names = sorted(os.listdir(net))
+    except OSError:
+        names = []
+    addrs = _ip_addrs(runner)
+    ifs: list[dict] = []
+    wol: dict[str, dict] = {}
+    ts = None
+    for n in names:
+        base = os.path.join(net, n)
+        if n == "tailscale0":
+            ts = addrs.get(n, (None, None))[0]
+            ts = ts.split("/")[0] if ts else None
+            continue
+        if n == "lo" or not os.path.exists(os.path.join(base, "device")):       # 仮想（veth・bridge・docker など）は数えない
+            continue
+        wireless = os.path.exists(os.path.join(base, "wireless")) or os.path.exists(os.path.join(base, "phy80211"))
+        carrier = _sysread(os.path.join(base, "carrier")) == "1"
+        sp = _sysread(os.path.join(base, "speed"))
+        cidr, brd = addrs.get(n, (None, None))
+        ifs.append({"name": n, "mac": (_sysread(os.path.join(base, "address")) or "").lower() or None, "ipv4": cidr, "broadcast": brd,
+                    "carrier": carrier, "wired": not wireless,
+                    "speed": int(sp) if sp and sp.lstrip("-").isdigit() and int(sp) > 0 else None})
+        wk = _sysread(os.path.join(base, "device", "power", "wakeup"))
+        et = _ethtool_wol(n, runner) if not wireless else {"supports": None, "wake_on": None, "magic": "unknown"}
+        wol[n] = {"wakeup": wk if wk in ("enabled", "disabled") else "unknown", "supports_wake_on": et["supports"], "wake_on": et["wake_on"],
+                  "magic": et["magic"]}
+    ranked = sorted(ifs, key=lambda i: (0 if i["wired"] and i["carrier"] else 1 if i["wired"] else 2))
+    pref, issue = None, "no_nic"
+    if ranked:
+        top = ranked[0]
+        w = wol[top["name"]]
+        if not top["wired"]:
+            issue = "wifi_only"
+        elif not top["carrier"]:
+            issue = "no_carrier"
+        elif w["magic"] == "unsupported":
+            issue = "wol_unsupported"
+        elif w["wakeup"] == "disabled" or w["magic"] == "disabled":
+            issue = "wakeup_disabled"
+        elif w["wakeup"] == "unknown" and w["magic"] == "unknown":
+            issue = "unknown"
+        else:
+            issue = None
+            pref = {"interface": top["name"], "mac": top["mac"], "broadcast": top["broadcast"], "wired": True, "carrier": True}
+    ms = _sysread(os.path.join(sys_root, "power", "mem_sleep")) or ""
+    sel = ms[ms.find("[") + 1:ms.find("]")] if "[" in ms and "]" in ms else None
+    return {"interfaces": ifs, "tailscale_ipv4": ts, "wol": wol, "preferred_wake": pref, "wake_issue": issue,
+            "power": {"can_suspend": _login1("CanSuspend", runner), "can_poweroff": _login1("CanPowerOff", runner),
+                      "can_reboot": _login1("CanReboot", runner), "sleep_type": sel}}
+
+
+def op_netinfo(req: dict, runner=None) -> dict:
+    return out(200, collect_network("/sys", runner))
 
 
 # ---------------------------------------------------------------- モデルの管理
@@ -473,13 +611,17 @@ def op_models_list(req: dict) -> dict:
         pass
     items = []
     for alias, m in nodeagent.available_models(cfg).items():
+        if m["runtime"] == "strata":      # 大きさ・量子化・載るかは llama.cpp の物差しなので出さない（strata は実機の VRAM で確かめる）
+            items.append({"id": alias, "runtime": "strata", "file": os.path.basename(m["file"]), "size_mb": None, "quant": None,
+                          "ctx": m["ctx"], "parallel": m["parallel"], "ngl": None, "loaded": alias in loaded, "source": "config", "fits_vram": None})
+            continue
         try:
             size = os.path.getsize(m["file"])
         except OSError:
             size = 0
         q = QUANT_RE.search(os.path.basename(m["file"]))
         size_mb = size // (1024 * 1024)
-        items.append({"id": alias, "file": os.path.basename(m["file"]), "size_mb": size_mb, "quant": q.group(1).upper() if q else None,
+        items.append({"id": alias, "runtime": "llama.cpp", "file": os.path.basename(m["file"]), "size_mb": size_mb, "quant": q.group(1).upper() if q else None,
                       "ctx": m["ctx"], "parallel": m["parallel"], "ngl": m.get("ngl", cfg["llama"]["ngl"]), "loaded": alias in loaded,
                       "source": "config" if alias in configured else "dir",
                       # 載るかの目安（重み×1.1＋文脈の分の余裕 1GB）。ControlDeck の model_fit と同じく目安で、実際は llama-server のログで確かめる
@@ -533,6 +675,8 @@ def op_models_remove(req: dict) -> dict:
     if alias in set(req.get("loaded") or []):
         return err(409, "読み込み中のモデルです。外してから", ecode="loaded")
     removed_file = ""
+    if delete_file and alias in avail and avail[alias]["runtime"] == "strata":
+        return err(400, "strata のモデルはファイルを消しません（設定の項目だけ外します）", ecode="outside")
     if delete_file and alias in avail:
         root = _models_dir(cfg)
         f = avail[alias]["file"]
@@ -547,7 +691,7 @@ def op_models_remove(req: dict) -> dict:
     return out(200, {"ok": True, "model": alias, "deleted_file": removed_file}, reload_models=True)
 
 
-OPS = {"update": op_update, "rollback": op_rollback, "power": op_power, "logs": op_logs, "diag": op_diag,
+OPS = {"netinfo": op_netinfo, "update": op_update, "rollback": op_rollback, "power": op_power, "logs": op_logs, "diag": op_diag,
        "models_list": op_models_list, "models_add": op_models_add, "models_remove": op_models_remove}
 
 

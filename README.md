@@ -111,6 +111,16 @@ install.sh は /etc/os-release の ID が `steamos` なら steamos、それ以�
 - 守り: 127.0.0.1 だけ・Host が `127.0.0.1:8794`／`localhost:8794` 以外は 403・書き換えは Origin と CSRF（ページに埋めた token＝SameSite=Strict の cookie＝header）・同じ機械の別の利用者の接続は 403（`/proc/net/tcp` の持ち主）・推論 PC 用の鍵は画面に使わない・外部の CDN なし・CSP は自分だけ。
 - 実測（2026-12-19・開発機・Python 3.12・1 ページ読んだ後）: 画面のプロセス **VmRSS 21.0 MB（RssAnon 9.6 MB）**。開かれていない間は 0（プロセスが無い）。
 
+## モデルごとのランタイム（0.5.0〜。llama.cpp か Strata。CONTRACT.md 2.2 節）
+`models` の項目に `runtime`（既定 `llama.cpp`・`strata`）。strata の例（`control` は Strata の components/control/<版>、`run_config` は run config の JSON。どちらも絶対パス）:
+```json
+{"models": {"qwen4-35b-strata": {"runtime": "strata", "control": "/home/deck/strata/components/control/0.1.84", "run_config": "/home/deck/strata/run/balanced.json"}}}
+```
+代理が `<control>/python/bin/python3 serve/server.py --engine strata --config <run_config> --host 127.0.0.1 --no-api-key --offline --port ${PORT}`（cwd=control・env PYTHONPATH=control）を llama-swap の cmd に書く。STRATA_* の環境変数は run config の JSON の中で渡る。
+口の引数の名前は設定 `strata.port_arg`（既定 `--port`）。`exe`・`args`・`env`（STRATA_・HIP_・ROCR_・HSA_ など許す名前だけ）を直に書く形も可。値に空白・引用符・改行・`$` があれば断る（shell を通さない）。
+実機の数字（2026-12-19・Steam Deck・RX 9070 XT 16 GB・Qwen4-35B-A3B）: Strata Balanced 63.2〜63.8 tok/s（混ざり 1.7〜2.4）・llama.cpp Vulkan Q4_K_M 44.1 tok/s（4.0〜4.8）。読み込み 4.5〜8.1 秒。エンジンの RSS 22.5 GB（RssAnon 3.3 GB・ほかはファイルのページ）。止めてから VRAM の解放まで 0.42〜0.46 秒。
+Strata が作った派生には作った機械の絶対パスが入っていて別の機械では動かない（docs/ISSUES.md #33）。
+
 ## ゲーム・配信への明け渡し（0.4.0〜。目標: 開始から 2 秒以内に VRAM が空く）
 - `reaper SteamLaunch` の印は 1 回で外す。推論の子がいる間だけ /proc を 0.5 秒おきに見る（`yield.scan_s`）。止め方: 依頼の中断 → unload（0.5 秒で打ち切り）→ SIGTERM → 1 秒で SIGKILL（子孫まで）。別のスレッドで行うので tick と watchdog は止まらない。
   検出→子の終了の秒は出来事 `child_yielded`・journal（`yield: …`）・`/diag` の `last_yield` に残る。**実機で測ってほしい**（試験は偽の子で 1 秒＋α を確かめただけ）。
