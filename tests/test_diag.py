@@ -72,6 +72,19 @@ class DiagTests(ServedCase):
         self.assertEqual(j["ops"], nodeagent.ops_enabled(self.cfg))
         self.assertIn("diag", j["ops"])
 
+    def test_diag_has_stream_source_and_recovery(self):
+        """目的: /diag に配信の判定の出どころ（stream_source: judged_by・activity・serverinfo の last_ok_at・last_error）と、guard.sh の最後の記録（errors.recovery）が出る。
+        根拠: 2026-12-19 実機の報告（配信の判定の出どころ・止まった理由を /diag から見たい）。"""
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "recovery.json").write_text('{"event":"start_limit","reason":"config_error","trial":false}')
+        self.running()
+        code, j = self.jreq("GET", "/diag")
+        self.assertEqual(code, 200, j)
+        src = j["stream_source"]
+        self.assertIn(src["judged_by"], ("activity", "serverinfo", "proc", "none"))
+        self.assertTrue({"last_try_at", "last_ok_at", "last_error"} <= set(src["activity"]))
+        self.assertEqual(j["errors"]["recovery"]["reason"], "config_error")
+
     def test_diag_reports_gaming(self):
         """目的: ゲーム中は gaming=true・reason=gaming・game が診断に出る。
         根拠: 2026-12-19 利用者の依頼（診断。なぜ使えないかが分かる）。"""

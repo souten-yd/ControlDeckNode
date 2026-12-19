@@ -389,7 +389,20 @@ def warnings_of(cfg: dict) -> list[str]:
     if not int(cfg["swap"].get("ttl") or 0):
         w.append("swap.ttl が 0 です（使われないモデルを外さず、VRAM と RAM を持ち続けます）")
     w += [p for p in nodeagent.validate_config(cfg) if "SteamShine" in p]
+    if not nodeagent.available_models(cfg):
+        w.append("置いてあるモデルがありません（models_dir の *.gguf か models の設定）。置くまで推論は始まりません")
+    for name, key in (("llama-swap", ("swap", "binary")), ("llama-server", ("llama", "binary"))):
+        if not os.access(os.path.expanduser(cfg[key[0]][key[1]]), os.X_OK):
+            w.append(f"{name} が置かれていません（{cfg[key[0]][key[1]]}）。置くまで推論は始まりません（状態 not_installed）")
     return w
+
+
+def _json_file(path: str):
+    try:
+        v = json.loads(read_text(path, "null"))
+    except ValueError:
+        return None
+    return v if isinstance(v, dict) else None
 
 
 def op_diag(req: dict, runner=None) -> dict:
@@ -417,10 +430,12 @@ def op_diag(req: dict, runner=None) -> dict:
                    "core_rss_kb": req.get("rss_core_kb"), "ops_rss_kb": nodeagent.rss_kb()},
         "parts": _parts(st, req.get("rss_core_kb")),
         "gaming": st.get("reason") in ("gaming", "streaming"), "busy": st.get("busy"), "reason": st.get("reason"), "game": st.get("game"),
-        "errors": {"last_error": (st.get("server") or {}).get("last_error"), "recent": abnormal, "update": update or None},
+        "errors": {"last_error": (st.get("server") or {}).get("last_error"), "recent": abnormal, "update": update or None,
+                   "recovery": _json_file(os.path.join(sd, "recovery.json"))},
         "clock": _clock(runner), "cert": _cert(sd, runner),
         "uptime_s": req.get("uptime_s"), "threads": req.get("threads"), "ops_running": req.get("ops_running"),
         "lkg_marked_this_run": req.get("lkg_marked"),
+        "stream_source": req.get("stream_source"),
         "warnings": warnings_of(cfg),
         "ops": nodeagent.ops_enabled(cfg),
     }

@@ -9,7 +9,7 @@
 ## 1. つなぎ方（ペア）
 - 口は 1 つ（既定 `8791`。SteamShine の口 47984・47989〜47991・47998〜48000・48010 と mDNS 5353 は使わない。SteamShine の `port` を変えていればその基準からずらした口）。
 - 通信は **TLS（自己署名。ControlDeck は証明書の sha256 を固定＝ピン留め）** か、WireGuard・Tailscale の中の http（代理の設定 `trusted_tunnel: true`）か loopback だけ。
-- 鍵は `Authorization: Bearer <鍵>`。代理は sha256 だけ保存し（`api_key_sha256`）、鍵の値をログ・応答に出さない。鍵が無い・違うは **401**。
+- 鍵は `Authorization: Bearer <鍵>`。代理は sha256 だけ保存し（`api_key_sha256`）、鍵の値をログ・応答に出さない。鍵が無い・違うは **401**。`/health`・`/status` も同じ（鍵なしで読める口は無い）。ControlDeck の probe（`nodes.py` の `probe` → `auth_headers`）も `/models`・`/health`・`/status` の全部に `Authorization` を付けて呼ぶ（2026-12-19 確認）。
 - **ペア済み** = ControlDeck の登録に鍵があり、https なら証明書の sha256 を固定している（http は Tailscale・WireGuard・loopback）。遠隔の操作（4 節）はペア済みのノードだけ（ControlDeck の `node_ops.paired`）。RunPod などの外部の GPU は対象外。
 - 鍵の回し替え: 代理で `nodeagent.py genkey` → 新しい鍵を ControlDeck の登録へ（宛先・鍵を変えると手元の昇格は取り消され、もう一度の明示が要る）。証明書の回し替え: 代理の `node.crt`・`node.key` を消して起こし直す → 新しい sha256 を登録へ。期限は `/diag` の `cert.not_after`。
 
@@ -30,11 +30,13 @@
  "busy":false, "reason":null, "since":null, "resume_at":null, "game":null, "manual_disabled":false,
  "gpu":{"vendor":"amd","busy_percent":3,"vram_used_mb":9000,"vram_total_mb":16384},
  "server":{"state":"running","pid":4242,"loaded":["qwen-14b"],"available":["qwen-14b","gemma-12b"],
-           "slots":{"total":2,"in_use":0},"last_error":null},
+           "slots":{"total":2,"in_use":0},"missing":[],"last_error":null},
  "switching":null, "switch_cost":{"seconds":60,"hold_seconds":300,"hold_until":null},
  "inflight":0, "ops":["diag","events","power","update","rollback","logs","models"], "time":1700000000.0}
 ```
-`reason` は `gaming`（Steam の reaper SteamLaunch）・`streaming`（SteamShine の配信）・`power`（電源の操作中）・`manual`・`loading`・`server_down`。
+`reason` は `gaming`（Steam の reaper SteamLaunch）・`streaming`（SteamShine の配信）・`power`（電源の操作中）・`manual`・`loading`・`server_down`（部品はあるのに推論サーバが動いていない）・`not_installed`（部品が置かれていない）。
+`not_installed` のとき `server.state` も `not_installed`、`server.missing` に足りない部品（`llama-swap`・`llama-server`・`models`）。代理は部品が揃うまで推論の子の起動を試みず、10 秒に 1 回の確認で揃ったら起動する。
+モデルが 0 個でも芯は起動する（無いことは `/diag` の `warnings` と `not_installed`）。
 ControlDeck は busy のノードへ振らず、開始前の 503（`X-Node-Busy`）は次の候補へ回し、ストリーム中の `node_busy` は再送しない。
 
 ### SteamShine の状態の口（読む側）
@@ -57,7 +59,7 @@ ControlDeck は busy のノードへ振らず、開始前の 503（`X-Node-Busy`
 | `agent_start`（`abnormal`）・`agent_stop` | 代理の起動（前の回が異常で止まったら `abnormal: true`）・正常な停止 | 掲示板。abnormal は通知 |
 | `child_restart`（`reason`）・`child_giveup`（`restarts`） | 推論の子だけを起こし直した・繰り返すので一定時間あきらめた | 掲示板。giveup は通知 |
 | `memory_low`（`available_mb`） | 空きメモリが少ないのでモデルを外した | 掲示板・通知 |
-| `loop_rollback`（`from`・`to`・`crashes`・`reason`）・`loop_no_lkg`・`start_limit` | 再起動のループで最後に正常だった版へ戻した・戻す版が無い・起動の上限で止まった（guard.sh が書く） | 掲示板・通知 |
+| `loop_rollback`（`from`・`to`・`crashes`・`reason`）・`loop_no_lkg`・`start_limit`（`version`・`reason`・`trial`・`detail`） | 再起動のループ・起動の上限・設定の誤りで、試用中の版を最後に正常だった版へ戻した（`reason` は `loop`・`start_limit`・`config_error`）・戻す版が無い・止めたままにした（`start_limit`。`reason` は `start_limit` か `config_error`、`trial` は false、`detail` は設定の誤りの理由）（guard.sh が書く） | 掲示板・通知 |
 | `update_ok`・`update_rolled_back`・`update_failed`（`version`・`from`・`reason`） | 更新の結果（install.sh apply が書き、次の起動で代理が拾う） | 掲示板。戻し・失敗は通知 |
 | `lkg`（`lkg`） | 最後に正常だった版の印を付けた | 掲示板 |
 | `power`（`action`・`force`）・`power_failed`（`action`・`detail`） | 電源の操作を受けた・断られた（polkit・Steam の抑止など） | 掲示板。failed は通知 |
@@ -91,12 +93,17 @@ ControlDeck は busy のノードへ振らず、開始前の 503（`X-Node-Busy`
 `restarts`（`starts_24h`・`crashes_24h`・`recent`・`child`〔子の起こし直しの時刻と理由〕・`child_paused_until`）・`child`（`/status` の server）・
 `gpu`（`/status` の gpu＋`temp_c`）・`disk`（ホーム・models_dir・状態の空き）・`memory`（`available_mb`・`total_mb`・`unit`〔cgroup の current・high・max〕・`core_rss_kb`・`ops_rss_kb`）・
 `parts`（起きている部品と RSS: `core`〔常に〕・`ops`〔診断の処理〕・`llama-swap`・`llama-server`〔モデルごと〕）・
-`gaming`・`busy`・`reason`・`game`・`errors`（`last_error`・`recent`〔最近の異常の出来事〕・`update`〔最後の更新の記録〕）・
-`clock`（`time`・`ntp_synced`。ControlDeck は自分の時刻と比べられる）・`cert`（`not_after`）・`uptime_s`・`threads`・`ops_running`・`warnings`（`--mlock`・`--no-mmap`・`ttl=0`・SteamShine の口との重なり）・`ops`。
+`gaming`・`busy`・`reason`・`game`・`errors`（`last_error`・`recent`〔最近の異常の出来事〕・`update`〔最後の更新の記録〕・`recovery`〔guard.sh の最後の記録 recovery.json。`event`・`reason`・`trial`・`detail`〕）・
+`stream_source`（配信の判定の出どころ: `judged_by` は `activity`〔SteamShine の状態の口〕・`serverinfo`・`proc`〔/proc のゲーム検出〕・`none`〔SteamShine が動いていない・見ていない〕、`steamshine_running`、
+`activity` と `serverinfo` それぞれの `last_try_at`・`last_ok_at`〔最後に読めた時刻〕・`last_error`〔読めなかった理由の符号: `http_<コード>`・`bad_json`・`bad_schema`・`bad_http`・`timeout`・`unreachable`・`error`〕）・
+`clock`（`time`・`ntp_synced`。ControlDeck は自分の時刻と比べられる）・`cert`（`not_after`）・`uptime_s`・`threads`・`ops_running`・`warnings`（`--mlock`・`--no-mmap`・`ttl=0`・SteamShine の口との重なり・モデルが無い・llama-swap／llama-server が無い）・`ops`。
 
 ## 6. 自己回復（代理の中で閉じる。ControlDeck は出来事で知るだけ）
-- systemd --user の unit（`controldeck-node.service`）: `Type=notify`・`WatchdogSec=60`（芯の輪と見張りの両方が回っているときだけ `WATCHDOG=1`）・`Restart=on-failure`・
-  `StartLimitIntervalSec=600`・`StartLimitBurst=5`・`OnFailure=controldeck-node-recover.service`・`MemoryHigh=64M`・`MemoryMax=128M`・`ExecStartPre=guard.sh pre`。
+- systemd --user の unit（`controldeck-node.service`）: `Type=notify`・`WatchdogSec=60`（芯の輪と見張りの両方が回っているときだけ `WATCHDOG=1`）・`Restart=on-failure`・`RestartMode=direct`（自動の再起動の途中では OnFailure を動かさず、StartLimit に達したときだけ動く。systemd 254 以降。古い systemd は知らない項目の警告を出して無視する）・
+  `RestartPreventExitStatus=2`（設定の誤りの exit 2 は再起動しても直らないので繰り返さず、OnFailure で止める）・`StartLimitIntervalSec=600`・`StartLimitBurst=5`・`OnFailure=controldeck-node-recover.service`・`MemoryHigh=64M`・`MemoryMax=128M`・`ExecStartPre=guard.sh pre`。
+- OnFailure の recover（`guard.sh recover`）: `systemctl --user show` の `Result` を見て、`start-limit-hit`（StartLimit に達した）か `exit-code` かつ `ExecMainStatus=2`（設定の誤り）のときだけ動く。それ以外（自動の再起動の途中。古い systemd は失敗のたびに OnFailure が動く）は何も書かず何もしない。
+  戻すのは、いまの版が**試用中**（最後に正常だった版 lkg と違い、lkg が実在する）のときだけ。lkg へ設定の控えごと戻し、壊れた版を bad-versions に書いて起こし直す（理由は `start_limit` か `config_error`）。
+  試用中でない（前から入っている版・lkg が無い）なら起こさず止めたままにし、出来事 `start_limit`（`reason`・`trial: false`・`detail`）と recovery.json を残す。設定の誤りの理由は、代理が止まる前に `run/config-error` へ書き、guard.sh が `detail` へ写す。
 - ループ: いまの版が 10 分に 3 回、異常で止まったら（`run/running` の印が残ったまま次の起動）、guard.sh が最後に正常だった版（芯が 300 秒健康に回った版）へ、設定の控え（`lkg-config.json`）ごと戻し、
   戻した版を `bad-versions` に書く（自動では入れ直さない）。guard.sh は版のフォルダの外（`~/controldeck-node/guard.sh`）にあり、壊れた版のコードを読まない。
 - 推論の子（llama-swap・llama-server）は自分の scope（`controldeck-node-swap-*`）に置く（代理の MemoryMax が推論に効かない）。応答なし・落ちた・メモリが枯れたら子だけ起こし直す。10 分に 3 回を超えたら 10 分あきらめる。

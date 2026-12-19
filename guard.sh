@@ -2,7 +2,8 @@
 # ControlDeck ノードの代理の「起動の見張り」。版のフォルダの外（~/controldeck-node/guard.sh）に置き、壊れた版のコードを読まずに動く（bash と coreutils だけ）。
 #   guard.sh pre      systemd の ExecStartPre。前の回が異常で止まったか（run/running の印が残っている）を数え、
 #                     いまの版が WINDOW 秒の中で BURST 回以上異常で止まったら「ループ」とみなし、最後に正常だった版（lkg）へ設定の控えごと戻す。
-#   guard.sh recover  systemd の OnFailure（StartLimit に達して止まったとき）。lkg へ戻して起こし直す。lkg も同じ版なら起こさずに知らせる。
+#   guard.sh recover  systemd の OnFailure。StartLimit に達した・設定の誤り（exit 2）のときだけ動く（途中の失敗では何もしない）。
+#                     試用中の版（lkg と違う版）なら lkg へ戻して起こし直す。試用中でなければ止めたままにして知らせる。
 # 戻した版は bad-versions に書く（自動では入れ直さない。代理の update は明示の許可が無ければ断る）。
 # 出来事は state の events.jsonl・recovery.json に残し、代理が次の起動で拾い、メインサーバーが /control/events で拾う。
 set -u
@@ -64,14 +65,40 @@ cmd_pre() {
   exit 0                                         # 見張りの失敗で起動を止めない
 }
 
+trial_lkg() {  # 試用中（いまの版が最後に正常だった版と違う）で、戻す先の lkg が実在するなら、その lkg を出す。無ければ空
+  local cur lkg
+  cur="$(current)"; lkg="$(cat "$STATE/lkg" 2>/dev/null | tr -d '[:space:]')"
+  case "$lkg" in *[!0-9A-Za-z.-]*) lkg="" ;; esac
+  if [ -n "$lkg" ] && [ "$lkg" != "$cur" ] && [ -f "$APP/releases/$lkg/nodeagent.py" ]; then echo "$lkg"; fi
+}
+
+unit_prop() {  # systemctl --user show の 1 項目の値（読めなければ空）
+  systemctl --user show "$UNIT" -p "$1" --value 2>/dev/null | head -n 1 | tr -d '[:space:]'
+}
+
+# OnFailure から呼ばれる。止まった理由が「StartLimit に達した」か「設定の誤り（exit 2。再起動しても直らない）」のときだけ動く。
+# 自動の再起動の途中の失敗（古い systemd は RestartMode=direct を知らず、失敗のたびに OnFailure が動く）では何もしない。
+#   試用中の版（lkg と違う版）で止まった → lkg へ設定の控えごと戻して起こし直す。
+#   試用中でない（前から入っている版・lkg が無い）→ 起こさずに止めたままにし、出来事 start_limit（理由つき）を残す。
 cmd_recover() {
-  local cur; cur="$(current)"
-  if rollback_to_lkg "start_limit"; then
+  local cur result status why lkg detail
+  cur="$(current)"; result="$(unit_prop Result)"; status="$(unit_prop ExecMainStatus)"
+  if [ "$result" = "start-limit-hit" ]; then why="start_limit"
+  elif [ "$result" = "exit-code" ] && [ "$status" = "2" ]; then why="config_error"
+  else exit 0                                  # StartLimit に達していない（systemd がまだ起こし直す）
+  fi
+  lkg="$(trial_lkg)"
+  if [ -n "$lkg" ] && rollback_to_lkg "$why"; then
     systemctl --user reset-failed "$UNIT" 2>/dev/null || true
     systemctl --user start --no-block "$UNIT" 2>/dev/null || true
   else
-    event start_limit "\"version\":\"$cur\""
-    printf '{"event":"start_limit","version":"%s"}\n' "$cur" > "$STATE/recovery.json"
+    detail=null
+    if [ "$why" = "config_error" ] && [ -f "$STATE/run/config-error" ]; then   # 代理が書いた JSON の文字列 1 つ（ASCII）
+      detail="$(head -n 1 "$STATE/run/config-error" | head -c 1500)"
+      case "$detail" in \"*\") ;; *) detail=null ;; esac
+    fi
+    event start_limit "\"version\":\"$cur\",\"reason\":\"$why\",\"trial\":false,\"detail\":$detail"
+    printf '{"event":"start_limit","version":"%s","reason":"%s","trial":false,"detail":%s}\n' "$cur" "$why" "$detail" > "$STATE/recovery.json"
   fi
   exit 0
 }

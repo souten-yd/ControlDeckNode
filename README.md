@@ -74,6 +74,12 @@ CONTROLDECK_ALLOW_FETCH=1 ./install.sh fetch <llama.cpp の zip の URL> <llama-
 - 芯は 1 本の selectors の輪（受付・TLS・中継・操作の処理の待ち）と見張りの 1 本だけ（接続ごとのスレッドは作らない）。http.server・http.client・dataclasses・pathlib・argparse を読まない（ssl・hashlib は要るときだけ）。起動の後に `gc.freeze()`（閾値は既定のまま＝ため込まない）。
 - 実測（2026-12-19・開発機の Ubuntu の python3.12・TLS あり・子なし）: 芯の常駐 **VmRSS 約 25 MB = RssAnon（代理だけが持つ分）約 12.5 MB ＋ RssFile（libpython・libssl・libcrypto の共有の頁）約 12.5 MB**。スレッド 2 本。
   /status を読んだ後 +0.8 MB、/diag の後も芯は増えない（診断の処理は別のプロセスで約 15 MB・終われば 0）。前の版（http.server・接続ごとのスレッド）は 26.7 MB。
+  **ssl を読み込んだあとの実測（2026-12-19）**: 実機（Steam Deck・SteamOS 3.9.5・Python 3.14.6・SteamShine 稼働中）は VmRSS 29.2 MB・RssAnon 15.8 MB。開発機（3.12・子なし）で ssl まわりだけを測った増え分（import のみ・通信なし）:
+  `import ssl` だけで **VmRSS +6.1 MB（RssAnon +1.8 MB。残りは libssl・libcrypto の共有の頁）**。TLS で聞く（既定）なら、ssl は待ち受けの文脈のために起動時にどのみち読む（+6.0 MB / anon +1.6 MB）。
+  変更前の状態の口の読み（`http.client`＋`ssl.create_default_context()`）は、TLS で聞く構成で更に **+3.1 MB（anon +2.7 MB）**、TLS なし（trusted_tunnel）の構成では ssl ごと **+9.0 MB（anon +4.3 MB）**。
+  変更後（`socket`＋`ssl.SSLContext(PROTOCOL_TLS_CLIENT)` で HTTP/1.0 を 1 回送る。`http.client` を読まず、OS の CA の束も読まない）は、TLS で聞く構成で **+0.7 MB（anon +0.4 MB）**、TLS なしの構成で **+6.1 MB（anon +1.8 MB）**。
+  つまり実機の 29.2 MB のうち、状態の口の読みのために余計だった分は約 3 MB（anon 約 2.5 MB）で、これを削った（3.14 での値は実機で測り直す: `packaging/measure_rss.py`）。
+  **採らなかった案: ssl を読む子のプロセスを 2 秒ごとに起こす**。既定（TLS で聞く）では待ち受けのために芯が ssl を読むので芯は 1 MB も減らない。TLS なしの構成でも、python の起動（約 12 MB・数十 ms の CPU）を 2 秒ごとに繰り返す負荷の方が、常駐 +6 MB（SteamShine が動いているときだけ）より重い。
   SteamOS の python3 では未測定。測り方: `python3 packaging/measure_rss.py [秒]`（起こして待ち、VmRSS・RssAnon・RssFile・Threads と /diag の前後を表示）。
 - 推論の部品: llama-swap の `ttl`（既定 600 秒）で使われないモデルを外して VRAM と RAM を返す（`swap.ttl`）。モデルは mmap で読む（`--no-mmap`・`--mlock` は既定で使わない。指定すると /diag の warnings に出る）。
   ゲーム・配信が始まったら llama-server と llama-swap を全部止める。空きメモリが `child.min_mem_available_mb`（既定 768 MB）を切ったら読み込み済みのモデルを外す（出来事 `memory_low`）。
@@ -93,7 +99,10 @@ CONTROLDECK_ALLOW_FETCH=1 ./install.sh fetch <llama.cpp の zip の URL> <llama-
 - 固まった: `WatchdogSec=60`。輪と見張りの両方が回っているときだけ `WATCHDOG=1` を送るので、どちらかが固まれば systemd が止めて起こし直す。
 - 推論の子の異常（応答なしが 5 回・落ちた・読み込みの時間切れ・メモリの枯渇）: 子だけ起こし直す。10 分に 3 回を超えたら 10 分あきらめる（出来事 `child_giveup`→通知）。
 - 再起動の繰り返し: 版ごとに「異常で止まった回数」（guard.sh の `run/running` の印が残ったままの次の起動）を数え、**10 分に 3 回で、最後に正常だった版（芯が 300 秒健康に回った版。`lkg`）へ設定の控え（`lkg-config.json`）ごと戻す**。戻した版は `bad-versions` に入り、自動では入れ直さない（明示の `--allow-bad` だけ）。
-  systemd の StartLimit（10 分に 5 回）に達したら `OnFailure` の recover が同じく戻して起こし直す。lkg が無い・同じ版なら起こさず `start_limit` を知らせる。
+  unit に `RestartMode=direct`（systemd 254 以降。自動の再起動の途中では failed を経ず `OnFailure` が動かない）と `RestartPreventExitStatus=2`（設定の誤りの exit 2 は再起動を繰り返さない）を置いた。
+  `OnFailure` の recover は `Result` を見て、「StartLimit に達した（start-limit-hit）」か「設定の誤り（exit-code・ExecMainStatus=2）」のときだけ動く（古い systemd は `RestartMode` を「知らない項目」の警告だけで無視し、失敗のたびに OnFailure が動くが、recover が Result を見て何もしない。`systemd-analyze verify` で警告だけで通ることを確かめた）。
+  **戻すのは「試用中の版」だけ**（最後に正常だった版 lkg と違う版で、lkg が実在する）。試用中なら lkg へ設定の控えごと戻して起こし直す。前から入っている版・lkg が無いときは起こさず止めたままにし、`start_limit`（理由・詳細つき）を知らせる（理由は recovery.json と /diag の `errors.recovery`）。
+  設定の誤りで止まるときは、代理が `run/config-error` に理由を残す（モデルが 0 個は誤りではない）。
 - 戻しの仕組みは版のフォルダの外の `~/controldeck-node/guard.sh`（bash と coreutils だけ）にあり、**壊れた版のコードを読まない**。版のフォルダは current・previous・lkg の 3 つを残す。
 - 知らせ方: 代理は出来事をディスクに残し、メインサーバーが健康確認のたびに `/control/events` で拾って掲示板と通知（node_alert）と selftest へ出す（向きはメインサーバー→代理だけ。代理はメインサーバーの宛先も鍵も持たない）。
 
@@ -104,7 +113,7 @@ SteamShine（souten-yd/SteamShine。Sunshine をもとにした SteamOS 向け�
 | 口 | 基準 47989 から -5・0・+1・+2・+9・+10・+11・+21（47984・47989〜47991・47998〜48000・48010）と mDNS 5353。`sunshine.conf` の `port` で動く | 8791（待ち受け）・8792（llama-swap・127.0.0.1。2026-12-19 の実機で 8081 は別の物が使用中だったので避けた）・llama-server は 5800 から（127.0.0.1）。設定の検査と install.sh が SteamShine の口（conf の port を読む）と使用中の口を断る |
 | unit | `steamshine.service`・`steamshine-web-update.service`（一時）・`gamescope-session.service` の drop-in | `controldeck-node.service`・`controldeck-node-recover.service`・`controldeck-node-update-*`／`-rollback-*`（一時）・`controldeck-node-swap-*`（scope） |
 | パス | `~/.config/steamshine`・`~/.local/share/steamshine`・`~/.local/state/steamshine`・`~/.local/bin/steamshine`・`$XDG_RUNTIME_DIR/steamshine` | `~/controldeck-node`・`~/.config/controldeck-node`・`~/.local/share/controldeck-node` |
-| 配信中 | — | **ゲーム中と同じに扱う**（新しい推論を断り・走っている推論を止め・モデルを外す。reason=streaming）。SteamShine が動いているときだけ、**状態の口** `GET https://127.0.0.1:<conf の port+1>/api/steamshine/v1/host/activity`（loopback・認証なし・自己署名の証明書の検証を外す・1.5 秒の時間切れ・2 秒ごと）の `streaming.state` が idle 以外（starting・active・知らない値）なら配信中。読めないとき（404・つながらない・知らない schema_version・時間切れ）だけ、10 秒に 1 回の鍵なし `GET http://127.0.0.1:47989/serverinfo` の `SUNSHINE_SERVER_BUSY` に戻る。SteamShine が動いていなければ /proc のゲーム検出だけ。**SteamShine の子孫の headless gamescope は見ない**（SteamShine は接続が無くても待機させる。2026-12-19 の実機で常に配信中になった不具合）。電源は `power.blockers` で断る（詳細は CONTRACT.md「SteamShine の状態の口」） |
+| 配信中 | — | **ゲーム中と同じに扱う**（新しい推論を断り・走っている推論を止め・モデルを外す。reason=streaming）。SteamShine が動いているときだけ、**状態の口** `GET https://127.0.0.1:<conf の port+1>/api/steamshine/v1/host/activity`（loopback・認証なし・自己署名の証明書の検証を外す・1.5 秒の時間切れ・2 秒ごと）の `streaming.state` が idle 以外（starting・active・知らない値）なら配信中。読めないとき（404・つながらない・知らない schema_version・時間切れ）だけ（判定の出どころと読めた時刻・読めなかった理由は /diag の `stream_source`）、10 秒に 1 回の鍵なし `GET http://127.0.0.1:47989/serverinfo` の `SUNSHINE_SERVER_BUSY` に戻る。SteamShine が動いていなければ /proc のゲーム検出だけ。**SteamShine の子孫の headless gamescope は見ない**（SteamShine は接続が無くても待機させる。2026-12-19 の実機で常に配信中になった不具合）。電源は `power.blockers` で断る（詳細は CONTRACT.md「SteamShine の状態の口」） |
 | gamescope・仮想ディスプレイ | session guard が gamescope-session の起動を保留・lease | **触らない**（読むだけ）。ゲーム・配信の検出で止めるのは自分の子（llama-swap・llama-server）だけ |
 | 更新 | `steamshine-web-update.sh`（状態 `~/.local/state/steamshine/web-update.status`・固定の unit 名） | 状態のファイルが running の間・その unit が動いている間は更新を断る。自分の更新は flock（`update.lock`） |
 | OS の更新で消える領域 | /usr・/etc に置かない（/etc は keep の設定が要る） | 同じ（全部 $HOME の下） |
@@ -124,10 +133,20 @@ SteamShine に倣った所: systemd --user の unit・`Restart=on-failure`・`St
 - WoL: BIOS の WoL と NIC の `wol g` の両方が要る（ethtool は root が要り再起動で消える。NetworkManager の接続の `802-3-ethernet.wake-on-lan magic` は残る）。https://wiki.archlinux.org/title/Wol
 
 ## 実機で確かめる手順（ゲーム用 PC が届いたら・上から順に）
+`/health`・`/status` を含め、**全部の口は鍵が要る**（鍵なしは 401。CONTRACT.md と ControlDeck の probe がそうなっている。2026-12-19 に実機で鍵なしの確認が 401 になったのは手順の誤りで、約束どおり）。鍵は `nodeagent.py genkey` が 1 度だけ表示する。
 ```
-# 0. 入れる・起動（Game Mode でログインした状態で）
-bash install.sh install-pkg <tar.gz> --host <IP>; systemctl --user status controldeck-node controldeck-node-recover
-systemctl --user show controldeck-node -p Type -p WatchdogUSec -p MemoryHigh -p MemoryMax -p NRestarts
+# 段 2（部品なし・芯だけ）: モデルも llama-swap も llama.cpp も置かない状態で入れる
+bash install.sh install-pkg <tar.gz> --host <IP>; systemctl --user status controldeck-node controldeck-node-recover   # active (running) のまま・NRestarts=0
+systemctl --user show controldeck-node -p Type -p WatchdogUSec -p MemoryHigh -p MemoryMax -p NRestarts -p RestartMode -p RestartPreventExitStatus
+# 鍵つきで読む（-k は自己署名のため）。部品なしは busy=true・reason=not_installed・server.missing に llama-swap・llama-server・models
+K=<鍵>; curl -sk -H "Authorization: Bearer $K" https://127.0.0.1:8791/status | python3 -m json.tool
+curl -sk -o /dev/null -w '%{http_code}\n' https://127.0.0.1:8791/status          # 鍵なしは 401
+curl -sk -H "Authorization: Bearer $K" https://127.0.0.1:8791/diag | python3 -m json.tool   # warnings（モデル・部品なし）・stream_source（judged_by・last_ok_at・last_error）
+journalctl --user -u controldeck-node -n 50 --no-pager   # 「Triggering OnFailure」・exited:1 の繰り返しが無いこと。ps で llama-swap を起こそうとしていないこと
+# 部品を置いたら（利用者の許可を得て取得）10 秒以内に起動を試みる（reason が loading→ok）
+# 設定の誤り（試用中の版）: 入れた直後に config.json の listen_port を 47990 にして restart → exit 2 を繰り返さず、前の版（lkg）があれば戻る。lkg が無ければ止まったままで
+#   journalctl に Triggering OnFailure が 1 回・recovery.json に start_limit（reason=config_error・trial=false）
+cat ~/.local/share/controldeck-node/recovery.json
 # 1. 電源の可否（user のサービスの中から。yes / challenge / no）
 systemd-run --user --wait --pipe busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager CanSuspend
 systemd-inhibit --list          # Steam・ゲーム中の inhibitor
@@ -161,7 +180,7 @@ systemd-inhibit --list          # Steam・ゲーム中の inhibitor
 
 ## 確かめ方
 ```
-curl -sk -H "Authorization: Bearer <鍵>" https://<IP>:8791/status | python3 -m json.tool
+curl -sk -H "Authorization: Bearer <鍵>" https://<IP>:8791/status | python3 -m json.tool        # /health も同じ（鍵なしの確認は 401 になるのが正しい）
 curl -sk -H "Authorization: Bearer <鍵>" https://<IP>:8791/v1/models
 ~/controldeck-node/current/install.sh status
 ```
@@ -189,7 +208,7 @@ curl -sk -H "Authorization: Bearer <鍵>" https://<IP>:8791/v1/models
 ```json
 {"schema":"controldeck-node/1",
  "node":{"id":"steamos-pc","kind":"steamos-vulkan","agent_version":"0.1.0"},
- "busy":true, "reason":"gaming|manual|loading|server_down|null", "since":1700000000.0, "resume_at":1700000120.0,
+ "busy":true, "reason":"gaming|manual|loading|server_down|not_installed|null", "since":1700000000.0, "resume_at":1700000120.0,
  "game":{"app_id":"1245620","name":"ELDEN RING","source":"reaper","pids":[1234]},
  "manual_disabled":false,
  "gpu":{"vendor":"amd","busy_percent":37,"vram_used_mb":2048,"vram_total_mb":16384},
@@ -199,7 +218,7 @@ curl -sk -H "Authorization: Bearer <鍵>" https://<IP>:8791/v1/models
  "switch_cost":{"seconds":60,"hold_seconds":300,"hold_until":1700000300.0}, "time":1700000000.0}
 ```
 - `/health`: 使えるとき 200 `{"status":"ok","busy":false}`、busy のとき 503 `{"status":"busy","busy":true,"reason":...,"game":...}`＋`X-Node-Busy`。`/v1/models` も busy のときは 503。
-- 依頼の拒否は 503 `{"error":{"type":"node_busy","code":"gaming|manual|loading|server_down|busy_switching"},"status":{...}}`。**ゲートウェイは「busy なら振らない」「開始前の 503（X-Node-Busy）は次のノードへ」「ストリーム中の node_busy は再送しない・利用者へ中断を返す」を前提にする**。
+- 依頼の拒否は 503 `{"error":{"type":"node_busy","code":"gaming|manual|loading|server_down|not_installed|busy_switching"},"status":{...}}`。**ゲートウェイは「busy なら振らない」「開始前の 503（X-Node-Busy）は次のノードへ」「ストリーム中の node_busy は再送しない・利用者へ中断を返す」を前提にする**。
 - 全て `Authorization: Bearer <鍵>` が要る（無い・違うは 401）。鍵は sha256 だけ保存し、ログに出さない。
 
 ## 守る資料
