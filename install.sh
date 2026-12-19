@@ -31,6 +31,11 @@ STATE="$HOME/.local/share/controldeck-node"
 UNIT_DIR="$HOME/.config/systemd/user"
 UNIT="controldeck-node.service"
 RECOVER_UNIT="controldeck-node-recover.service"
+# 手元の Web 画面（芯とは別のプロセス。socket 起動で、開いたときだけ起きて 5 分使われなければ終わる）。口は 127.0.0.1:8794 だけ
+UI_UNIT="controldeck-node-ui.service"
+UI_SOCKET="controldeck-node-ui.socket"
+UI_PORT=8794
+DESKTOP_FILE="$HOME/.local/share/applications/controldeck-node.desktop"
 APPLY_WAIT="${CONTROLDECK_NODE_APPLY_WAIT:-90}"
 # SteamShine（同じ PC の配信のホスト）の口。基準（既定 47989）からのずらし -5・0・+1・+2・+9・+10・+11・+21 と mDNS 5353
 STEAMSHINE_OFFSETS="-5 0 1 2 9 10 11 21"
@@ -281,10 +286,11 @@ deploy_release() {
   if [ "$cur" != "$ver" ]; then
     rm -rf "$dest.new"; mkdir -p "$dest.new"
     cp -p "$src/nodeagent.py" "$src/gamedetect.py" "$dest.new/"
-    for f in agentops.py guard.sh install.sh README.md CONTRACT.md; do [ -f "$src/$f" ] && cp -p "$src/$f" "$dest.new/"; done
+    for f in agentops.py webui.py guard.sh install.sh README.md CONTRACT.md; do [ -f "$src/$f" ] && cp -p "$src/$f" "$dest.new/"; done
     printf '%s\n' "$ver" > "$dest.new/VERSION"
     chmod 644 "$dest.new/nodeagent.py" "$dest.new/gamedetect.py"; chmod 755 "$dest.new/install.sh" 2>/dev/null || true
     [ -f "$dest.new/agentops.py" ] && chmod 644 "$dest.new/agentops.py"
+    [ -f "$dest.new/webui.py" ] && chmod 644 "$dest.new/webui.py"
     rm -rf "$dest"; mv "$dest.new" "$dest"
     if [ -n "$cur" ]; then ln -sfn "releases/$cur" "$APP/previous.new" && mv -T "$APP/previous.new" "$APP/previous"; fi
     ln -sfn "releases/$ver" "$APP/current.new" && mv -T "$APP/current.new" "$APP/current"
@@ -363,8 +369,52 @@ Description=ControlDeck node agent recovery (start limit hit)
 Type=oneshot
 ExecStart=/bin/bash %h/controldeck-node/guard.sh recover
 UNITEOF
+  write_ui_units
   systemctl --user daemon-reload
   systemctl --user enable "$UNIT" >/dev/null
+  systemctl --user enable --now "$UI_SOCKET" >/dev/null 2>&1 || echo "注意: 手元の画面の socket を有効にできませんでした（systemctl --user status $UI_SOCKET）" >&2
+  systemctl --user try-restart "$UI_UNIT" >/dev/null 2>&1 || true   # 起きていれば新しい版の画面で起こし直す（起きていなければ何もしない）
+}
+
+# 手元の Web 画面の unit・socket・デスクトップのアイコン。画面は芯と別の unit（MemoryMax=64M）。127.0.0.1 だけで待ち、使われなければ 5 分で終わる。
+# 口 8794 は SteamShine（47984・47989〜47991・47998〜48000・48010）・代理（8791・8792・5800 台）と重ならない。
+write_ui_units() {
+  mkdir -p "$UNIT_DIR" "$(dirname "$DESKTOP_FILE")"
+  cat > "$UNIT_DIR/$UI_SOCKET" <<'UIUNITEOF'
+[Unit]
+Description=ControlDeck node local web UI (socket activation; 127.0.0.1 only)
+
+[Socket]
+ListenStream=127.0.0.1:8794
+BindIPv6Only=default
+
+[Install]
+WantedBy=sockets.target
+UIUNITEOF
+  cat > "$UNIT_DIR/$UI_UNIT" <<'UIUNITEOF'
+[Unit]
+Description=ControlDeck node local web UI (started on demand; exits after 5 minutes idle)
+Requires=controldeck-node-ui.socket
+After=controldeck-node-ui.socket
+
+[Service]
+Type=simple
+Environment=XDG_RUNTIME_DIR=%t
+ExecStart=/usr/bin/python3 -I -S %h/controldeck-node/current/webui.py --config %h/.config/controldeck-node/config.json --idle 300
+# 芯とは別の unit・別のメモリ（芯の上限 MemoryMax=128M とは数えない）
+MemoryMax=64M
+NoNewPrivileges=yes
+UIUNITEOF
+  cat > "$DESKTOP_FILE" <<'DESKTOPEOF'
+[Desktop Entry]
+Type=Application
+Name=ControlDeck ノード
+Comment=ControlDeck のノードの代理の画面（つなぐ・今の状態）
+Exec=xdg-open http://127.0.0.1:8794
+Icon=network-server
+Terminal=false
+Categories=Utility;
+DESKTOPEOF
 }
 
 # 動いていれば入れ替え後に起こし直す。動いていなければ、揃っていれば起こす
@@ -413,6 +463,8 @@ cmd_install() {  # $HERE の中身を入れる。引数: --host（複数可）--
   if [ ! -f "$CONF" ]; then
     check_port "$port" "待ち受け"
     [ "$upstream" = controldeck ] || check_port 8792 "llama-swap"
+    # 手元の画面の口。使われていても代理の導入は止めない（画面だけ使えない）
+    (check_port "$UI_PORT" "手元の画面") 2>/dev/null || echo "注意: 手元の画面の口 $UI_PORT は使えません。画面の socket は起動しないかもしれません" >&2
   fi
   deploy_release "${SRC_DIR:-$HERE}"
   clear_bad_version "$(cat "$APP/current/VERSION")"
@@ -614,7 +666,8 @@ cmd_status() {
 
 cmd_uninstall() {
   systemctl --user disable --now "$UNIT" 2>/dev/null || true
-  rm -f "$UNIT_DIR/$UNIT" "$UNIT_DIR/$RECOVER_UNIT"; systemctl --user daemon-reload || true
+  systemctl --user disable --now "$UI_SOCKET" "$UI_UNIT" 2>/dev/null || true
+  rm -f "$UNIT_DIR/$UNIT" "$UNIT_DIR/$RECOVER_UNIT" "$UNIT_DIR/$UI_UNIT" "$UNIT_DIR/$UI_SOCKET" "$DESKTOP_FILE"; systemctl --user daemon-reload || true
   rm -rf "$APP/agent" "$APP/releases" "$APP/current" "$APP/previous" "$APP/guard.sh"
   echo "代理と unit を消しました。残り: 設定 $CONF_DIR・状態/証明書 $STATE・llama.cpp/モデル $APP（--purge で全部消す）。lingering は必要なら: loginctl disable-linger $USER"
   if [ "${1:-}" = "--purge" ]; then rm -rf "$CONF_DIR" "$STATE" "$APP"; echo "全部消しました。"; fi

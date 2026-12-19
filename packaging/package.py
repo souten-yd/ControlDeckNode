@@ -29,7 +29,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]          # このリポジトリの直下
 NAME = "controldeck-node-agent"
 DEFAULT_KEY = "~/.keys/node-agent-release.pem"
-INCLUDE = ("nodeagent.py", "gamedetect.py", "agentops.py", "guard.sh", "install.sh", "README.md", "CONTRACT.md")   # 実行に要るものだけ（CONTRACT は約束の文書）
+INCLUDE = ("nodeagent.py", "gamedetect.py", "agentops.py", "webui.py", "guard.sh", "install.sh", "README.md", "CONTRACT.md")   # 実行に要るものだけ（CONTRACT は約束の文書）
 _VERSION = re.compile(r'^__version__ = "([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)"', re.M)
 _PUBKEY = re.compile(r'^PUBLIC_KEY_B64="([^"]*)"', re.M)
 

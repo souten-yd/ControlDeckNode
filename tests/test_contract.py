@@ -59,6 +59,31 @@ class ContractTests(ServedCase):
         self.assertIn(j["error"]["code"], EX["refusal_codes"])
         self.assertTrue(set(EX["refusal"]["error"]) <= set(j["error"]))
 
+    def test_pair_and_clients_examples_match_real_shapes(self):
+        """目的: 見本の pair_info・pair_ok・clients・role_forbidden・last_yield が、本物の応答の鍵の集まりと同じ（ペアの約束 1.1・1.2 節）。
+          見本の窓の上限・役割の一覧が実装の定数と同じ。
+        根拠: 2026-12-19 利用者の依頼（約束を CONTRACT.md と見本に写す。ControlDeck の fixture はこれに合わせて足す）。"""
+
+        code = self.ctl_open()
+        c, info = self.jreq("GET", "/pair/info", key=None)
+        self.assertEqual(set(info), set(EX["pair_info"]))
+        c, ok = self.jreq("POST", "/pair", {"code": code, "client_name": "x"}, key=None)
+        self.assertEqual(set(ok), set(EX["pair_ok"]))
+        self.assertEqual(self.req("POST", "/pair/confirm", {}, key=ok["api_key"])[0], EX["pair_codes"]["confirm"])
+        c, lst = self.jreq("GET", "/control/clients")
+        self.assertEqual(set(lst), set(EX["clients"]))
+        self.assertEqual(set(lst["clients"][0]), set(EX["clients"]["clients"][0]))
+        self.assertEqual(self.jreq("POST", "/control/power", {}, key=ok["api_key"])[1]["error"]["code"], "forbidden_role")
+        lim = EX["pair_limits"]
+        self.assertEqual((lim["window_s"], lim["window_fails"], lim["ip_fails"], lim["all_fails"], lim["code_digits"]),
+                         (nodeagent.PAIR_WINDOW_S, nodeagent.PAIR_MAX_FAILS, nodeagent.PAIR_IP_FAILS, nodeagent.PAIR_ALL_FAILS, 6))
+        self.assertEqual(tuple(EX["roles"]), nodeagent.ROLES)
+        self.assertEqual(EX["role_default"], "user")
+        self.assertTrue(set(EX["last_yield"]) >= {"at", "reason", "total_s", "killed"})
+
+    def ctl_open(self):
+        return nodeagent.ctl_call(self.cfg, {"op": "pair_open"})["code"]
+
 
 if __name__ == "__main__":
     unittest.main()

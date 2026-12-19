@@ -97,6 +97,25 @@ install.sh は /etc/os-release の ID が `steamos` なら steamos、それ以�
 - 推測（Ubuntu の実機で未確認）: `ubuntu-rocm` を含む llama.cpp の配布ビルドがあるか（無ければ `-DGGML_HIP=ON -DAMDGPU_TARGETS=gfx1201` で作る。R9700 = gfx1201 は利用者の機械の情報）。
   user の systemd（linger 有効）で電源の操作が polkit に通るか（断られたら今までどおり `power_failed`。sudo は使わない）。一覧は docs/ISSUES.md。
 
+## 6 桁のペア・機器と役割（0.4.0〜。CONTRACT.md 1.1・1.2 節）
+- 手でコピーする鍵・指紋の代わりに、**代理の画面か CLI で出した 6 桁**を ControlDeck の「機械を追加」へ入れる（10 分・1 回だけ・5 回誤ると閉じる・同じ IP は 10 分に 8 回の誤りで 429）。
+  開く: `python3 ~/controldeck-node/current/nodeagent.py pair [--role user|controller|primary]`（番号と短い指紋を表示。芯が動いていなければその旨を出して終わる）か、手元の画面（下）の「つなぐ」。窓・番号・保留の鍵は芯のメモリだけ。
+- 機器ごとの鍵: `~/.local/share/controldeck-node/clients.json`（0600）。**今までの鍵は「既存の司令塔」（primary）として自動で引き継ぐ**（登録済みを切らない）。役割は `primary`（全部・1 台）・`controller`（状態・推論・診断・出来事の読み）・`user`（推論と状態だけ）で、窓を開くときに選ぶ（既定 user）。
+  一覧・切る・主にする: `nodeagent.py clients | revoke <id> | promote <id>`（手元）、primary からの遠隔は `GET /control/clients`・`POST /control/clients/{id}/revoke|promote`。監査に `client_id`。
+  `allow_introductions`（既定 true）と、一覧の `introduced_by`・`introduced_at` は次の版（紹介）のための欄。いまは画面に表示するだけ。
+- 前提（Noesis の形と同じ）: 番号の候補は 100 万通り・窓の中の誤りは 5 回までなので、1 つの窓で当てられる確率は約 5/100 万。`allowed_peers` を広く（例 `192.168.68.0/22`・`100.64.0.0/10`）していても、守りは鍵・ピン・このペアの制限が中心になる。
+
+## 手元の Web 画面（0.4.0〜。開いたときだけ起きる）
+- アイコン（`~/.local/share/applications/controldeck-node.desktop`・「ControlDeck ノード」）か `xdg-open http://127.0.0.1:8794`。中身は日本語の 1 ページ: 「つなぐ」（6 桁と指紋を大きく出し残り時間を数える）・「今の状態」（使用中の理由・ゲーム・配信・GPU・モデル・再開までの残り・版・最後の明け渡し）・「つないである機器」（切る・主にする・紹介の許可の表示）。
+- 作り: 芯とは**別のプロセス**（`webui.py`）。`controldeck-node-ui.socket` が `127.0.0.1:8794` だけで待ち、開かれたときに `controldeck-node-ui.service`（`MemoryMax=64M`）が起き、**使われない時間が 5 分続くと自分で終わる**（芯は何も読み込まない・画面が落ちても芯は影響を受けない）。芯とは ctl.sock だけで話す。
+- 守り: 127.0.0.1 だけ・Host が `127.0.0.1:8794`／`localhost:8794` 以外は 403・書き換えは Origin と CSRF（ページに埋めた token＝SameSite=Strict の cookie＝header）・同じ機械の別の利用者の接続は 403（`/proc/net/tcp` の持ち主）・推論 PC 用の鍵は画面に使わない・外部の CDN なし・CSP は自分だけ。
+- 実測（2026-12-19・開発機・Python 3.12・1 ページ読んだ後）: 画面のプロセス **VmRSS 21.0 MB（RssAnon 9.6 MB）**。開かれていない間は 0（プロセスが無い）。
+
+## ゲーム・配信への明け渡し（0.4.0〜。目標: 開始から 2 秒以内に VRAM が空く）
+- `reaper SteamLaunch` の印は 1 回で外す。推論の子がいる間だけ /proc を 0.5 秒おきに見る（`yield.scan_s`）。止め方: 依頼の中断 → unload（0.5 秒で打ち切り）→ SIGTERM → 1 秒で SIGKILL（子孫まで）。別のスレッドで行うので tick と watchdog は止まらない。
+  検出→子の終了の秒は出来事 `child_yielded`・journal（`yield: …`）・`/diag` の `last_yield` に残る。**実機で測ってほしい**（試験は偽の子で 1 秒＋α を確かめただけ）。
+- 電源の自動の操作（自動で眠らせる・切る）は**ない**（2026-12-19 に確認）。将来足すなら既定は無効にし、条件に状態の口の `power.safe` と人が使っていないこと（logind の IdleHint）を入れる。配信中は force でも断る。
+
 ## 常駐の作り（芯と必要時起動・メモリ）
 - 芯は 1 本の selectors の輪（受付・TLS・中継・操作の処理の待ち）と見張りの 1 本だけ（接続ごとのスレッドは作らない）。http.server・http.client・dataclasses・pathlib・argparse を読まない（ssl・hashlib は要るときだけ）。起動の後に `gc.freeze()`（閾値は既定のまま＝ため込まない）。
 - 実測（2026-12-19・開発機の Ubuntu の python3.12・TLS あり・子なし）: 芯の常駐 **VmRSS 約 25 MB = RssAnon（代理だけが持つ分）約 12.5 MB ＋ RssFile（libpython・libssl・libcrypto の共有の頁）約 12.5 MB**。スレッド 2 本。
@@ -107,6 +126,8 @@ install.sh は /etc/os-release の ID が `steamos` なら steamos、それ以�
   変更後（`socket`＋`ssl.SSLContext(PROTOCOL_TLS_CLIENT)` で HTTP/1.0 を 1 回送る。`http.client` を読まず、OS の CA の束も読まない）は、TLS で聞く構成で **+0.7 MB（anon +0.4 MB）**、TLS なしの構成で **+6.1 MB（anon +1.8 MB）**。
   つまり実機の 29.2 MB のうち、状態の口の読みのために余計だった分は約 3 MB（anon 約 2.5 MB）で、これを削った（3.14 での値は実機で測り直す: `packaging/measure_rss.py`）。
   **採らなかった案: ssl を読む子のプロセスを 2 秒ごとに起こす**。既定（TLS で聞く）では待ち受けのために芯が ssl を読むので芯は 1 MB も減らない。TLS なしの構成でも、python の起動（約 12 MB・数十 ms の CPU）を 2 秒ごとに繰り返す負荷の方が、常駐 +6 MB（SteamShine が動いているときだけ）より重い。
+  **0.4.0 の実測**（同じ開発機・3 秒待ち）: 芯 VmRSS 約 27.4 MB（RssAnon 15.4 MB。0.3.1 は 25.2 MB・13.2 MB）。ペアの窓・機器の一覧・ctl.sock・明け渡しで約 +2 MB。スレッドは 2 本のまま（明け渡しの一時のスレッドはゲームの開始のときだけ）。
+  **見つけたこと（未適用）**: 同じコードを `nodeagent.py` を直接起動せず、`python3 -I -S -c "import sys; sys.path.insert(0,'<current>'); import nodeagent; sys.exit(nodeagent.main())"` のように**モジュールとして import して**起動すると、.pyc が使われ RssAnon が **15.4 MB → 7.6 MB**（VmRSS 約 19.6 MB）になった（スクリプトとして直接起動するとソース全体をその場でコンパイルし、その分が残る）。unit の ExecStart の変更が要るので、実機の systemd で確かめてから別の版で入れる（docs/ISSUES.md #28）。
   SteamOS の python3 では未測定。測り方: `python3 packaging/measure_rss.py [秒]`（起こして待ち、VmRSS・RssAnon・RssFile・Threads と /diag の前後を表示）。
 - 推論の部品: llama-swap の `ttl`（既定 600 秒）で使われないモデルを外して VRAM と RAM を返す（`swap.ttl`）。モデルは mmap で読む（`--no-mmap`・`--mlock` は既定で使わない。指定すると /diag の warnings に出る）。
   ゲーム・配信が始まったら llama-server と llama-swap を全部止める。空きメモリが `child.min_mem_available_mb`（既定 768 MB）を切ったら読み込み済みのモデルを外す（出来事 `memory_low`）。
@@ -258,6 +279,16 @@ curl -sk -H "Authorization: Bearer <鍵>" https://<IP>:8791/v1/models
 
 ## 守る資料
 守る資料（規格・未公開特許）を載せてよいのは、**家の LAN・鍵あり・暗号化した通信（自己署名 TLS の固定か WireGuard/Tailscale の中）で、利用者が「自分の機械」と明示して登録した（trust=home_lan）**ノードだけ。TLS なしで外へ聞く設定は起動時に断る。モデルの KV・ログ・ディスクは自分の機械に残る前提。ゲーム中に守る資料の依頼が来ても、他へ回さず待つか失敗にする（クラウドへ逃がさない）。
+
+## 実機で確かめる手順（0.4.0 の追加分）
+```
+# 6 桁のペア: 画面か CLI で番号を出し、ControlDeck（別の機械）から入れる。指紋の見比べ。user/controller の鍵で電源が 403 になること
+python3 ~/controldeck-node/current/nodeagent.py pair
+python3 ~/controldeck-node/current/nodeagent.py clients
+# 手元の画面: アイコンから開く／xdg-open http://127.0.0.1:8794。5 分放って systemctl --user status controldeck-node-ui（inactive になる）。開き直すと起きる
+# 明け渡し: 推論中（モデルを読み込んだ状態）で Steam からゲームを起動し、ゲームの開始から VRAM が空くまでの秒を測る
+journalctl --user -u controldeck-node | grep 'yield:'        # total_s・killed・各時刻。/diag の last_yield も同じ
+```
 
 ## 消し方
 ```
