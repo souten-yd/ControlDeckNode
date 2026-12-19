@@ -24,9 +24,11 @@ event() {  # $1 = 種類、$2 = 本文の残り（JSON の断片。値は版の�
   printf '{"ts":%s,"at":"%s","kind":"%s"%s}\n' "$(date +%s%N)" "$(date +%Y-%m-%dT%H:%M:%S)" "$1" "${2:+,$2}" >> "$STATE/events.jsonl"
 }
 
-crashes_in_window() {  # いまの版の、WINDOW 秒の中の異常な止まり方の回数
+crashes_in_window() {  # いまの版の、WINDOW 秒の中の異常な止まり方の回数。手で（または更新で）入れた時刻の印（installed.log）より後の分だけ数える
   [ -f "$STATE/starts.log" ] || { echo 0; return; }
-  awk -v v="$1" -v t="$((NOW - WINDOW))" '$2=="crash" && $3==v && $1>=t {n++} END {print n+0}' "$STATE/starts.log"
+  local mark=0
+  [ -f "$STATE/installed.log" ] && mark="$(awk -v v="$1" '$2==v && $1+0>m {m=$1+0} END {print m+0}' "$STATE/installed.log")"
+  awk -v v="$1" -v t="$((NOW - WINDOW))" -v m="$mark" '$2=="crash" && $3==v && $1>=t && $1>m {n++} END {print n+0}' "$STATE/starts.log"
 }
 
 rollback_to_lkg() {  # $1 = 理由。戻せたら 0
@@ -56,11 +58,11 @@ cmd_pre() {
     echo "$NOW crash $(cut -d' ' -f1 "$STATE/run/running" 2>/dev/null || echo "$cur")" >> "$STATE/starts.log"
     : > "$STATE/run/last-crash"
   fi
-  echo "$NOW start $cur" >> "$STATE/starts.log"
-  if [ "$(wc -l < "$STATE/starts.log")" -gt 200 ]; then tail -n 100 "$STATE/starts.log" > "$STATE/starts.log.new" && mv -f "$STATE/starts.log.new" "$STATE/starts.log"; fi
   if [ -n "$cur" ] && [ "$(crashes_in_window "$cur")" -ge "$BURST" ]; then
     rollback_to_lkg "loop" && cur="$(current)"
   fi
+  echo "$NOW start $cur" >> "$STATE/starts.log"      # 戻した後の版で記録する（戻す前の版ではなく）
+  if [ "$(wc -l < "$STATE/starts.log")" -gt 200 ]; then tail -n 100 "$STATE/starts.log" > "$STATE/starts.log.new" && mv -f "$STATE/starts.log.new" "$STATE/starts.log"; fi
   echo "$cur $NOW" > "$STATE/run/running"      # 代理が異常でなく終わったら消す（残っていれば次の回に「異常」と数える）
   exit 0                                         # 見張りの失敗で起動を止めない
 }

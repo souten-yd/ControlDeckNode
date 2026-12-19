@@ -66,7 +66,7 @@ CONTROLDECK_ALLOW_FETCH=1 ./install.sh fetch <llama.cpp の zip の URL> <llama-
 - 起動は `systemd --user`（`WantedBy=default.target`）。Game Mode（gamescope-session の自動ログイン）でログインすると user の systemd が立ち、そこで動く（SteamShine と同じ）。
   **lingering は既定で有効にしない**（有効にすると SteamShine など同じ利用者の unit もログイン前に起きてしまう。SteamShine は linger を使わない決まり）。ログイン前から動かしたいときだけ `--linger`（steamshine.service があれば有効にしない）。
 - 入れるとき（設定がまだ無いとき）、待ち受けの口と llama-swap の口（8792）が SteamShine の口と重なる・ほかの物が使っていると止まる（`--port` で別の口）。
-- 設定は `~/.config/controldeck-node/config.json`（0600）。主な項目: `listen_host/listen_port`・`tls`（`self-signed` か `off`。`off` は loopback か `trusted_tunnel: true`＝WireGuard/Tailscale の中のときだけ許す）・`resume_delay`（既定 120 秒）・
+- 設定は `~/.config/controldeck-node/config.json`（0600）。主な項目: `listen_host`（文字列 1 つか、その並び。例 `["127.0.0.1","100.126.135.93"]`。まだ無い住所も `IP_FREEBIND` で待ち受け、bind できない住所は落ちずに 10 秒ごとに再試行して /diag の warnings に出す）/`listen_port`・`allowed_peers`（許す接続元の CIDR の並び。空は絞らない・loopback は常に許す。許していない接続元は TLS の握手の前に閉じ、監査に `connect denied` を同じ IP で 1 分に 1 行まで残す。/diag に `allowed_peers`・`peer_rejects`）・`tls`（`self-signed` か `off`。`off` は loopback か `trusted_tunnel: true`＝WireGuard/Tailscale の中のときだけ許す）・`resume_delay`（既定 120 秒）・
   `swap.hold_seconds`（既定 300 秒）・`swap.preload`・`swap.extra_yaml`（matrix で複数同時に載せる）・`models_dir`・`models`・`llama`・`game`（`ignore_app_ids`・`extra_game_patterns`・`fdinfo`）。
 - ControlDeck へ登録する値: URL（`https://<IP>:8791`）・鍵・証明書の sha256（固定）・`kind`（steamos-vulkan / steamos-rocm / linux-cuda）・`trust: home_lan`。
 
@@ -170,6 +170,14 @@ K=<鍵>; curl -sk -H "Authorization: Bearer $K" https://127.0.0.1:8791/status | 
 curl -sk -o /dev/null -w '%{http_code}\n' https://127.0.0.1:8791/status          # 鍵なしは 401
 curl -sk -H "Authorization: Bearer $K" https://127.0.0.1:8791/diag | python3 -m json.tool   # warnings（モデル・部品なし）・stream_source（judged_by・last_ok_at・last_error）
 journalctl --user -u controldeck-node -n 50 --no-pager   # 「Triggering OnFailure」・exited:1 の繰り返しが無いこと。ps で llama-swap を起こそうとしていないこと
+# 段 3（LAN・Tailscale へ公開）: 待ち受ける住所と許す接続元を明示して入れ直す。既存の設定は --host / --allow を付けた項目だけ上書きされる（控え config.json.bak-<時刻>・前後を出力）
+#   LAN:       bash install.sh install-pkg <tar.gz> --host <LAN の IP> --allow <メインサーバーの IP>/32
+#   Tailscale: bash install.sh install-pkg <tar.gz> --host 127.0.0.1 --host <このPCの Tailscale の IP> --allow <メインサーバーの Tailscale の IP>/32
+#   （--host 127.0.0.1 を足すと手元の診断を続けられる。TLS なしにするなら全部 loopback か --tunnel）
+# 許していない IP から（別の機械で）curl が握手の前に切られること、/diag の peer_rejects が増えること、audit.jsonl に connect denied が 1 分 1 行で残ること。
+# 証明書: ControlDeck はピン留めのとき check_hostname=False で sha256 だけを照らす（app/models_mgmt/nodes.py:697）ので、住所を変えても cert_hosts を作り直す必要は無い（新しい住所は証明書の SAN に無いままでよい）。
+# ログイン直後に Tailscale の住所がまだ無くても IP_FREEBIND で落ちずに待ち受ける。落ちて戻る確認: tailscale down → up で NRestarts が増えないこと。
+# 戻った直後の入れ直し: ループで戻された版を bash install.sh install-pkg <tar.gz> で手で入れると bad-versions から外れ、残っている古い crash の記録ですぐ戻されない。状態は bash install.sh status
 # 部品を置いたら（利用者の許可を得て取得）10 秒以内に起動を試みる（reason が loading→ok）
 # 設定の誤り（試用中の版）: 入れた直後に config.json の listen_port を 47990 にして restart → exit 2 を繰り返さず、前の版（lkg）があれば戻る。lkg が無ければ止まったままで
 #   journalctl に Triggering OnFailure が 1 回・recovery.json に start_limit（reason=config_error・trial=false）

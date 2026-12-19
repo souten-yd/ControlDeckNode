@@ -3,9 +3,10 @@
 # パッケージ（controldeck-node-agent-<版>.tar.gz。署名つき・docs は README）の中にも、この install.sh がそのまま入っている。
 #   install.sh install-pkg <tar.gz> [--manifest <m>] [--sig <s>] [install の引数]
 #                                            署名と sha256 を確かめてから展開し、current を切り替えて起こし直す（普通はこれ）
-#   install.sh install [--host <待ち受けの IP>] [--port 8791] [--tls self-signed|off] [--tunnel] [--linger]
-#                      [--profile steamos|linux] [--upstream llama-swap|controldeck]   （新しい設定を作るときだけ。省略時は /etc/os-release の ID で
+#   install.sh install [--host <待ち受けの IP>]... [--allow <接続元の CIDR>]... [--port 8791] [--tls self-signed|off] [--tunnel] [--linger]
+#                      [--profile steamos|linux] [--upstream llama-swap|controldeck]   （profile・upstream は新しい設定を作るときだけ。省略時は /etc/os-release の ID で
 #                                            steamos→steamos、それ以外→linux。upstream は llama-swap）
+#                                            --host と --allow は複数回指定できる。既存の設定は、これらを明示したときだけその項目を上書きする（控えを作る）
 #                                            この install.sh と同じフォルダの中身（展開済みのパッケージ・リポジトリ）をそのまま入れる（署名は見ない）
 #   install.sh verify <tar.gz> [--manifest <m>] [--sig <s>]   確かめるだけ
 #   install.sh rollback                      前の版へ戻す（もう一度で元へ）
@@ -294,6 +295,9 @@ deploy_release() {
     [ "$d" = "$keep_cur" ] || [ "$d" = "$keep_prev" ] || [ "$d" = "$keep_lkg" ] || rm -rf "$APP/releases/$d"
   done
   install_guard "$src"
+  # 入れた時刻の印（guard.sh は、その版の異常終了のうち印より後の分だけを数える。戻した直後の入れ直しがすぐ戻されないように）
+  mkdir -p "$STATE"; echo "$(date +%s) $ver" >> "$STATE/installed.log"
+  if [ "$(wc -l < "$STATE/installed.log")" -gt 50 ]; then tail -n 20 "$STATE/installed.log" > "$STATE/installed.log.new" && mv -f "$STATE/installed.log.new" "$STATE/installed.log"; fi
   rm -rf "$APP/agent"   # 旧い配置（版なし）の代理のコード。設定・鍵・モデルは別の場所なので残る
 }
 
@@ -370,17 +374,33 @@ restart_if_needed() {
   fi
 }
 
-cmd_install() {  # $HERE の中身を入れる。引数: --host --port --tls --tunnel
-  local host="0.0.0.0" port="8791" tls="self-signed" tunnel=false linger=false profile="" upstream="llama-swap"
+# 手で入れた版（install・install-pkg）を bad-versions から外す（利用者が明示して入れ直したため）。遠隔の更新（apply）は外さない
+clear_bad_version() {
+  local ver="$1"
+  [ -f "$STATE/bad-versions" ] && grep -qx "$ver" "$STATE/bad-versions" || return 0
+  grep -vx "$ver" "$STATE/bad-versions" > "$STATE/bad-versions.new" || true
+  mv -f "$STATE/bad-versions.new" "$STATE/bad-versions"
+  printf '{"ts":%s,"at":"%s","kind":"bad_version_cleared","version":"%s"}\n' "$(date +%s%N)" "$(date +%Y-%m-%dT%H:%M:%S)" "$ver" >> "$STATE/events.jsonl"
+  echo "版 $ver を bad-versions から外しました（手で入れ直したため）"
+}
+
+cmd_install() {  # $HERE の中身を入れる。引数: --host（複数可）--allow（複数可）--port --tls --tunnel --profile --upstream
+  local hosts=() allows=() port="8791" tls="self-signed" tunnel=false linger=false profile="" upstream="llama-swap"
   while [ $# -gt 0 ]; do
     case "$1" in
-      --host) host="$2"; shift 2 ;; --port) port="$2"; shift 2 ;; --tls) tls="$2"; shift 2 ;; --tunnel) tunnel=true; shift ;;
+      --host) [ $# -ge 2 ] || die "--host に値がありません"; hosts+=("$2"); shift 2 ;;
+      --allow) [ $# -ge 2 ] || die "--allow に値がありません"; allows+=("$2"); shift 2 ;; --port) port="$2"; shift 2 ;; --tls) tls="$2"; shift 2 ;; --tunnel) tunnel=true; shift ;;
       --linger) linger=true; shift ;;
       --profile) profile="$2"; shift 2 ;; --upstream) upstream="$2"; shift 2 ;;
       *) die "不明な引数: $1" ;;
     esac
   done
   command -v python3 >/dev/null || die "python3 がありません"
+  local hosts_given=0
+  if [ ${#hosts[@]} -gt 0 ]; then hosts_given=1; else hosts=("0.0.0.0"); fi
+  local a; for a in "${allows[@]+"${allows[@]}"}"; do
+    python3 -c 'import ipaddress,sys; ipaddress.ip_network(sys.argv[1], strict=False)' "$a" 2>/dev/null || die "--allow は CIDR で指定します（例 192.168.68.200/32）: $a"
+  done
   [ -n "$profile" ] || profile="$(detect_profile)"
   case "$profile" in steamos|linux) ;; *) die "--profile は steamos か linux です" ;; esac
   case "$upstream" in llama-swap|controldeck) ;; *) die "--upstream は llama-swap か controldeck です" ;; esac
@@ -389,19 +409,47 @@ cmd_install() {  # $HERE の中身を入れる。引数: --host --port --tls --t
     [ "$upstream" = controldeck ] || check_port 8792 "llama-swap"
   fi
   deploy_release "${SRC_DIR:-$HERE}"
+  clear_bad_version "$(cat "$APP/current/VERSION")"
   mkdir -p "$CONF_DIR" "$STATE"
   chmod 700 "$STATE" "$CONF_DIR"
   local first=false
   if [ ! -f "$CONF" ] || ! grep -q api_key_sha256 "$CONF"; then first=true; fi
   if [ ! -f "$CONF" ]; then   # 既存の設定は書き換えない（版を上げても設定・鍵・証明書は残る）
-    python3 - "$CONF" "$host" "$port" "$tls" "$tunnel" "$profile" "$upstream" "$([ "$profile" = linux ] && suggest_kind || true)" <<'PY'
+    python3 - "$CONF" "$port" "$tls" "$tunnel" "$profile" "$upstream" "$([ "$profile" = linux ] && suggest_kind || true)" "${#hosts[@]}" "${hosts[@]}" "${allows[@]+"${allows[@]}"}" <<'PY'
 import json, sys, os
-path, host, port, tls, tunnel, profile, upstream, kind = sys.argv[1:]
-cfg = {"listen_host": host, "listen_port": int(port), "tls": tls, "trusted_tunnel": tunnel == "true", "profile": profile}
+path, port, tls, tunnel, profile, upstream, kind, nh = sys.argv[1:9]
+rest = sys.argv[9:]
+hosts, allows = rest[:int(nh)], rest[int(nh):]
+cfg = {"listen_host": hosts[0] if len(hosts) == 1 else hosts, "listen_port": int(port), "tls": tls, "trusted_tunnel": tunnel == "true", "profile": profile}
 if kind: cfg["kind"] = kind
 if upstream != "llama-swap": cfg["upstream"] = {"mode": upstream}
+if allows:
+    cfg["allowed_peers"] = allows
 json.dump(cfg, open(path, "w"), indent=2)
 os.chmod(path, 0o600)
+PY
+  elif [ "$hosts_given" = 1 ] || [ ${#allows[@]} -gt 0 ]; then   # 既存の設定は、明示した項目だけ上書きする（控えを作り、前後を出す）
+    python3 - "$CONF" "$hosts_given" "${#hosts[@]}" "${#allows[@]}" "${hosts[@]}" "${allows[@]+"${allows[@]}"}" <<'PY'
+import json, os, shutil, sys, time
+path, hg, nh, na = sys.argv[1:5]
+rest = sys.argv[5:]
+hosts, allows = rest[:int(nh)], rest[int(nh):]
+cfg = json.load(open(path))
+bak = path + ".bak-" + time.strftime("%Y%m%d-%H%M%S")
+shutil.copy2(path, bak)
+os.chmod(bak, 0o600)
+changes = []
+if hg == "1":
+    changes.append(("listen_host", cfg.get("listen_host"), hosts[0] if len(hosts) == 1 else hosts))
+if int(na):
+    changes.append(("allowed_peers", cfg.get("allowed_peers"), allows))
+for k, old, new in changes:
+    print(f"設定を更新: {k}: {json.dumps(old)} → {json.dumps(new)}")
+    cfg[k] = new
+json.dump(cfg, open(path + ".new", "w"), indent=2)
+os.chmod(path + ".new", 0o600)
+os.replace(path + ".new", path)
+print("設定の控え: " + bak)
 PY
   fi
   local key=""
@@ -554,6 +602,7 @@ cmd_rollback() {
 cmd_status() {
   [ -f "$APP/current/VERSION" ] && echo "版: $(cat "$APP/current/VERSION")"
   systemctl --user --no-pager status "$UNIT" || true
+  if [ -s "$STATE/bad-versions" ]; then echo "bad-versions（ループで戻した版。手で install-pkg すると外れる）: $(tr '\n' ' ' < "$STATE/bad-versions")"; else echo "bad-versions: なし"; fi
   [ -f "$STATE/disabled" ] && echo "手動の「使わない」: オン（$STATE/disabled）" || echo "手動の「使わない」: オフ"
 }
 

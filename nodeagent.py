@@ -86,6 +86,7 @@ DEFAULTS: dict = {
     "listen_port": 8791,
     "tls": "self-signed",                     # self-signed | off（off は loopback か trusted_tunnel=true のときだけ）
     "trusted_tunnel": False,                  # WireGuard/Tailscale の中だけで聞くとき true（TLS なしを許す）
+    "allowed_peers": [],                      # 許す接続元の CIDR の並び（例 ["192.168.68.200/32", "100.64.0.0/10"]）。空は絞らない。loopback は常に許す
     "state_dir": "~/.local/share/controldeck-node",
     "api_key_sha256": "",
     "poll_interval": 2.0,
@@ -148,6 +149,64 @@ def is_loopback(host: str) -> bool:
     return host in ("127.0.0.1", "::1", "localhost")
 
 
+def listen_hosts(cfg: dict) -> list[str]:
+    """listen_host は文字列 1 つか、その並び。常に並びで返す（重複は 1 つに）。"""
+    v = cfg.get("listen_host")
+    items = [v] if isinstance(v, str) else list(v or [])
+    out: list[str] = []
+    for h in items:
+        if isinstance(h, str) and h.strip() and h.strip() not in out:
+            out.append(h.strip())
+    return out
+
+
+def open_listener(host: str, port: int) -> socket.socket:
+    """待ち受けの口。IP_FREEBIND（IPv6 は IPV6_FREEBIND）で、まだ住所が無くても（Tailscale がログインの直後で未接続など）bind できる。"""
+    v6 = ":" in host
+    s = socket.socket(socket.AF_INET6 if v6 else socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            if v6:
+                s.setsockopt(socket.IPPROTO_IPV6, 78, 1)    # IPV6_FREEBIND
+            else:
+                s.setsockopt(socket.IPPROTO_IP, 15, 1)      # IP_FREEBIND
+        except OSError:
+            pass                                             # FREEBIND の無い環境は、住所があるときだけ bind できる（失敗は再試行）
+        s.bind((host, port))
+        s.listen(64)
+    except OSError:
+        s.close()
+        raise
+    return s
+
+
+def parse_peers(entries) -> list:
+    """allowed_peers（CIDR の文字列の並び）→ ip_network の並び。空なら ipaddress を読まない（芯のメモリ）。形が悪ければ ValueError。"""
+    if not entries:
+        return []
+    import ipaddress
+    if not isinstance(entries, (list, tuple)):
+        raise ValueError("allowed_peers は CIDR の並びです")
+    return [ipaddress.ip_network(str(e).strip(), strict=False) for e in entries]
+
+
+def peer_allowed(host: str, nets: list) -> bool:
+    """接続元の IP が許されるか。loopback は常に許す。nets が空なら絞らない。IPv4 の写像（::ffff:a.b.c.d）は IPv4 として見る。読めない IP は断る。"""
+    if not nets:
+        return True
+    import ipaddress
+    try:
+        ip = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        return False
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_loopback:
+        return True
+    return any(ip.version == n.version and ip in n for n in nets)
+
+
 def upstream_target(cfg: dict) -> tuple[int, str]:
     """controldeck の上流の (口, パスの前置き)。url は loopback の http だけ（外へ出さない）。不正なら ValueError。"""
     from urllib.parse import urlsplit
@@ -182,8 +241,15 @@ def validate_config(cfg: dict) -> list[str]:
     problems = []
     if not cfg["api_key_sha256"]:
         problems.append("鍵がありません（nodeagent.py genkey で作る）")
-    if cfg["tls"] == "off" and not (is_loopback(cfg["listen_host"]) or cfg["trusted_tunnel"]):
+    hosts = listen_hosts(cfg)
+    if not hosts:
+        problems.append("listen_host がありません（文字列か、その並び）")
+    if cfg["tls"] == "off" and not (all(is_loopback(h) for h in hosts) or cfg["trusted_tunnel"]):
         problems.append("TLS なしで聞けるのは loopback か trusted_tunnel=true（WireGuard/Tailscale の中）のときだけ")
+    try:
+        parse_peers(cfg.get("allowed_peers"))
+    except ValueError as exc:
+        problems.append(f"allowed_peers の形が正しくありません（CIDR の並び）: {exc}")
     if cfg.get("profile") not in PROFILES:
         problems.append(f"profile は {' か '.join(PROFILES)} のどちらかです")
     mode = cfg["upstream"].get("mode")
@@ -1002,20 +1068,29 @@ class Conn:
 class AgentServer:
     """受付の口。接続ごとのスレッドを作らず、1 本の輪で受付・鍵・中継・必要時起動の操作の待ちを回す。"""
 
-    def __init__(self, cfg: dict, sup: Supervisor, lsock: socket.socket, ssl_ctx=None) -> None:
-        self.cfg, self.sup, self.lsock, self.ssl_ctx = cfg, sup, lsock, ssl_ctx
+    def __init__(self, cfg: dict, sup: Supervisor, lsock, ssl_ctx=None, pending: dict | None = None) -> None:
+        """lsock は待ち受けのソケット 1 つかその並び（空でもよい）。pending は bind できなかった {住所: 理由}（10 秒ごとに再試行）。"""
+        self.cfg, self.sup, self.ssl_ctx = cfg, sup, ssl_ctx
+        self.lsocks: list[socket.socket] = [] if lsock is None else (list(lsock) if isinstance(lsock, (list, tuple)) else [lsock])
+        self.lsock = self.lsocks[0] if self.lsocks else None
+        self.listen_pending: dict[str, str] = dict(pending or {})
+        self._retry_at = time.monotonic() + 10
         self.sel = selectors.DefaultSelector()
-        self.server_address = lsock.getsockname()
+        self.server_address = self.lsock.getsockname() if self.lsock else (listen_hosts(cfg)[0], int(cfg["listen_port"]))
         self._r, self._w = socket.socketpair()
-        for s in (self.lsock, self._r, self._w):
+        for s in (*self.lsocks, self._r, self._w):
             s.setblocking(False)
-        self.sel.register(self.lsock, selectors.EVENT_READ, ("listen", None))
+        for s in self.lsocks:
+            self.sel.register(s, selectors.EVENT_READ, ("listen", s))
         self.sel.register(self._r, selectors.EVENT_READ, ("wake", None))
         self.conns: set[Conn] = set()
         self._masks: dict[int, int] = {}
         self._stop = False
         self._done = threading.Event()
         self.ops_running = 0
+        self.peer_nets = parse_peers(cfg.get("allowed_peers"))
+        self.peer_rejects = 0                      # 拒んだ接続の数（/diag）
+        self._reject_logged: dict[str, float] = {}  # IP → 最後に監査へ書いた monotonic（同じ IP は 1 分に 1 行）
         sup.inflight.wake = self.wake
 
     # ---- 輪
@@ -1037,7 +1112,7 @@ class AgentServer:
                     kind, c = key.data
                     try:
                         if kind == "listen":
-                            self._accept()
+                            self._accept(c)
                         elif kind == "wake":
                             try:
                                 self._r.recv(4096)
@@ -1058,7 +1133,7 @@ class AgentServer:
         finally:
             for c in list(self.conns):
                 self._close(c)
-            for s in (self.lsock, self._r, self._w):
+            for s in (*self.lsocks, self._r, self._w):
                 try:
                     s.close()
                 except OSError:
@@ -1100,14 +1175,36 @@ class AgentServer:
         except OSError:
             pass
 
-    def _accept(self) -> None:
+    def _retry_listen(self) -> None:
+        """bind できなかった住所を 10 秒ごとに再試行する（落ちない。FREEBIND が無い環境でも、住所が現れたら待ち受けが始まる）。"""
+        now = time.monotonic()
+        if not self.listen_pending or now < self._retry_at:
+            return
+        self._retry_at = now + 10
+        for host in list(self.listen_pending):
+            try:
+                s = open_listener(host, int(self.cfg["listen_port"]) or self.server_address[1])
+            except OSError as exc:
+                self.listen_pending[host] = errno.errorcode.get(exc.errno or 0, "OSError")
+                continue
+            s.setblocking(False)
+            self.lsocks.append(s)
+            self.lsock = self.lsock or s
+            self.sel.register(s, selectors.EVENT_READ, ("listen", s))
+            del self.listen_pending[host]
+
+    def _accept(self, listener=None) -> None:
+        listener = listener or self.lsock
         while True:
             try:
-                sock, addr = self.lsock.accept()
+                sock, addr = listener.accept()
             except (BlockingIOError, InterruptedError):
                 return
             except OSError:
                 return
+            if self.peer_nets and not peer_allowed(str(addr[0]) if addr else "", self.peer_nets):
+                self._reject_peer(sock, str(addr[0]) if addr else "")   # 握手の前に閉じる（鍵の総当たりも受けない）
+                continue
             sock.setblocking(False)
             tls = self.ssl_ctx is not None
             if tls:
@@ -1119,6 +1216,23 @@ class AgentServer:
             c = Conn(sock, str(addr[0]) if addr else "", tls)
             self.conns.add(c)
             self._set(c.sock, ("client", c), True, False)
+
+    def _reject_peer(self, sock, host: str) -> None:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        self.peer_rejects += 1
+        now = time.monotonic()
+        last = self._reject_logged.get(host)
+        if last is not None and now - last < 60:
+            return
+        if len(self._reject_logged) >= 256:        # 溜め込まない: 古い物を捨てる
+            self._reject_logged = {h: t for h, t in self._reject_logged.items() if now - t < 60}
+            if len(self._reject_logged) >= 256:
+                self._reject_logged.clear()
+        self._reject_logged[host] = now
+        audit(self.cfg, "connect", "denied", host, reason="peer_not_allowed")
 
     # ---- 読み書き
     def _recv(self, sock) -> bytes | None:
@@ -1323,7 +1437,11 @@ class AgentServer:
                                               "child_paused_until": sup.child_paused_until,
                                               "ops_running": self.ops_running, "threads": threading.active_count(),
                                               "uptime_s": round(time.monotonic() - sup.boot_mono, 1), "lkg_marked": sup.lkg_marked,
-                                              "stream_source": sup.stream_src})
+                                              "stream_source": sup.stream_src,
+                                              "allowed_peers": list(self.cfg.get("allowed_peers") or []),
+                                              "peer_rejects": self.peer_rejects,
+                                              "listen_pending": dict(self.listen_pending),
+                                              "listen_hosts": listen_hosts(self.cfg)})
         if p == "/control/power" and m == "POST":
             return self._power(c)
         if p == "/control/update" and m == "POST":
@@ -1675,6 +1793,7 @@ class AgentServer:
 
     def _housekeeping(self) -> None:
         now = time.monotonic()
+        self._retry_listen()
         for c in list(self.conns):
             if c.sock is None:
                 continue
@@ -1757,7 +1876,18 @@ def cert_fingerprint(cert) -> str:
 
 
 def build_server(cfg: dict, sup: Supervisor) -> AgentServer:
-    lsock = socket.create_server((cfg["listen_host"], cfg["listen_port"]), backlog=64, reuse_port=False)
+    lsocks: list[socket.socket] = []
+    pending: dict[str, str] = {}
+    port = int(cfg["listen_port"])
+    for host in listen_hosts(cfg):
+        try:
+            s = open_listener(host, port)
+        except OSError as exc:        # 住所がまだ無い・使われている: 落とさず 10 秒ごとに再試行し、/diag の warnings に出す
+            pending[host] = errno.errorcode.get(exc.errno or 0, "OSError")
+            continue
+        lsocks.append(s)
+        if port == 0:
+            port = s.getsockname()[1]
     ctx = None
     if cfg["tls"] == "self-signed":
         import ssl
@@ -1766,7 +1896,7 @@ def build_server(cfg: dict, sup: Supervisor) -> AgentServer:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(cert, key)
-    return AgentServer(cfg, sup, lsock, ctx)
+    return AgentServer(cfg, sup, lsocks, ctx, pending)
 
 
 def cmd_genkey(config_path: str) -> None:
