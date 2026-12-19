@@ -151,13 +151,30 @@ class WindowTests(PairBase):
 
 
 class FlowTests(PairBase):
+    def test_network_is_added_to_pair_ok_only_and_failure_keeps_key(self):
+        """目的: /pair の成功には network（interfaces・wol・preferred_wake・power など）が付き、/pair/info には出ない。収集の処理を起こせなくても
+          鍵の発行は成功し network は null（鍵は 1 度しか返らないので失敗にしない）。
+        根拠: 2026-12-19 利用者の依頼（機械を追加でピンコードだけで MAC などが入る）。"""
+        c, info = self.jreq("GET", "/pair/info", key=None)
+        self.assertNotIn("network", info)
+        c, j = self.pair(self.open_window())
+        self.assertEqual(c, 200)
+        self.assertTrue({"interfaces", "tailscale_ipv4", "wol", "preferred_wake", "wake_issue", "power"} <= set(j["network"]), j["network"])
+        orig = nodeagent.start_op_process
+        nodeagent.start_op_process = lambda *a, **k: (_ for _ in ()).throw(OSError("x"))
+        self.addCleanup(setattr, nodeagent, "start_op_process", orig)
+        c, j = self.pair(self.open_window())
+        self.assertEqual(c, 200)
+        self.assertIsNone(j["network"])
+        self.assertTrue(j["api_key"])
+
     def test_correct_code_pending_then_confirm_keeps_old_key(self):
         """目的: 正しい番号で新しい鍵（保留）が 1 度だけ返り、confirm するまでは使えない。confirm で本採用。古い鍵（ほかの機器）は無効にならない。番号は使用済み。
         根拠: 2026-12-19 約束と追記（confirm はほかの機器の鍵を無効にしない）。"""
         code = self.open_window()
         c, j = self.pair(code, "Mac mini")
         self.assertEqual(c, 200)
-        self.assertEqual(set(j), {"api_key", "cert_sha256", "node_id", "name", "kind", "profile", "version", "client_id", "role"})
+        self.assertEqual(set(j), {"api_key", "cert_sha256", "node_id", "name", "kind", "profile", "version", "client_id", "role", "network"})
         self.assertEqual(j["role"], "user")
         self.assertRegex(j["client_id"], r"^c-[0-9a-f]{8}$")
         self.assertEqual(self.pair(code)[0], 404)                                     # 番号は使用済み
