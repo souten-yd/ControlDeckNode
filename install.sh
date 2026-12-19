@@ -314,7 +314,7 @@ write_unit() {
 [Unit]
 Description=ControlDeck node agent
 After=network-online.target
-# 繰り返しの最後の砦（10 分に 5 回で止まり、OnFailure の recover が lkg へ戻す）。先に guard.sh の「10 分に 3 回」が効く
+# 繰り返しの最後の砦（10 分に 5 回で止まり、OnFailure の recover が、試用中の版なら lkg へ戻す）。先に guard.sh の「10 分に 3 回」が効く
 StartLimitIntervalSec=600
 StartLimitBurst=5
 OnFailure=controldeck-node-recover.service
@@ -330,6 +330,11 @@ ExecStartPre=/bin/bash %h/controldeck-node/guard.sh pre
 ExecStart=/usr/bin/python3 -I -S %h/controldeck-node/current/nodeagent.py run --config %h/.config/controldeck-node/config.json
 Restart=on-failure
 RestartSec=5
+# 自動の再起動の途中では failed を経ず OnFailure を動かさない（StartLimit に達したときだけ動く。systemd 254 以降。古い systemd は
+# 「知らない項目」の警告だけで無視し、その場合は guard.sh recover が Result を見て途中の失敗では何もしない）
+RestartMode=direct
+# exit 2 は設定の誤り。再起動しても直らないので繰り返さず、OnFailure の recover に判断させる（試用中の版なら前の版へ戻す）
+RestartPreventExitStatus=2
 WatchdogSec=60
 # 止め方の予算: 依頼の中断と unload（3 秒）＋llama-swap の TERM の待ち（stop_timeout 15 秒）＋KILL の後の回収（5 秒）＋余裕 7 秒
 TimeoutStopSec=30

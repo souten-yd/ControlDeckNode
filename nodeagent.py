@@ -194,8 +194,7 @@ def validate_config(cfg: dict) -> list[str]:
             upstream_target(cfg)
         except ValueError as exc:
             problems.append(str(exc))
-    elif not available_models(cfg):
-        problems.append("置いてあるモデルがありません（models_dir の *.gguf か models の設定）")
+    # モデルが 0 個でも芯は起動する（モデルは後から置ける）。無いことは /diag の warnings と状態 not_installed に出す
     reserved = steamshine_ports(cfg["steamshine"]["conf"])
     ports = [("listen_port", cfg["listen_port"])] + ([("swap.port", cfg["swap"]["port"])] if mode != "controldeck" else [])
     for name, port in ports:
@@ -438,6 +437,12 @@ class Supervisor:
         self._ticks = 0
         self._serverinfo = (0.0, False)
         self._activity: tuple[float, dict | None] = (-1e9, None)   # 状態の口の最後の読み（時刻・応答。読めなければ None）
+        self._activity_err: str | None = None
+        self._missing: tuple[float, list[str]] = (-1e9, [])         # 部品の確認の結果（時刻・足りない物）
+        # 配信の判定の出どころ（/diag の stream_source）: activity=SteamShine の状態の口・serverinfo・proc=/proc のゲーム検出・none=見ていない
+        self.stream_src: dict = {"judged_by": "none", "steamshine_running": False,
+                                 "activity": {"last_try_at": None, "last_ok_at": None, "last_error": None},
+                                 "serverinfo": {"last_try_at": None, "last_ok_at": None, "last_error": None}}
         self.boot_mono = time.monotonic()
         self.loop_beat = time.monotonic()
         self.tick_beat = time.monotonic()
@@ -632,36 +637,68 @@ class Supervisor:
     def _fetch_activity(self) -> dict | None:
         ss = self.cfg["steamshine"]
         base = steamshine_base_port(ss["conf"], int(ss["serverinfo_url_port"]))
-        return gamedetect.fetch_activity(base + 1, float(ss.get("activity_timeout_s", 1.5)))
+        act, self._activity_err = gamedetect.fetch_activity_ex(base + 1, float(ss.get("activity_timeout_s", 1.5)))
+        return act
 
     def read_activity(self, now: float, fresh: bool = False) -> dict | None:
         """状態の口を読む（間隔 activity_poll_s。読めなかった後は 10 秒あける。fresh=True は必ず読む）。読めなければ None。"""
         at, act = self._activity
         wait = float(self.cfg["steamshine"].get("activity_poll_s", 2.0)) if act is not None else 10.0
         if fresh or now - at >= wait:
+            self._activity_err = None
             try:
                 act = self.fetch_activity()
             except Exception:   # noqa: BLE001 - 読めない = 今までの serverinfo へ戻る
-                act = None
+                act, self._activity_err = None, "error"
             self._activity = (now, act)
+            a = self.stream_src["activity"]
+            a["last_try_at"] = now
+            if act is not None:
+                a["last_ok_at"], a["last_error"] = now, None
+            else:
+                a["last_error"] = self._activity_err or "unreadable"
         return act
+
+    def missing_parts(self, now: float) -> list[str]:
+        """推論に要る部品で、まだ置かれていない物（llama-swap・llama-server・モデル）。10 秒に 1 回だけ確かめる（置かれたら次の確認で起動を試みる）。"""
+        at, cur = self._missing
+        if now - at >= 10:
+            cur = []
+            if not os.access(os.path.expanduser(self.cfg["swap"]["binary"]), os.X_OK):
+                cur.append("llama-swap")
+            if not os.access(os.path.expanduser(self.cfg["llama"]["binary"]), os.X_OK):
+                cur.append("llama-server")
+            if not available_models(self.cfg):
+                cur.append("models")
+            self._missing = (now, cur)
+        return cur
 
     def _streaming(self, procs, now: float):
         """配信中なら Game。SteamShine が動いていなければ None。状態の口が読めればそれだけで決め（serverinfo は使わない）、読めないときだけ serverinfo の BUSY。
         headless gamescope の有無では決めない（SteamShine が接続なしでも待機させる・2026-12-19 の実機の不具合）。"""
         ss = self.cfg["steamshine"]
-        if not ss.get("enabled") or not gamedetect.steamshine_running(procs):
+        src = self.stream_src
+        running = bool(ss.get("enabled")) and gamedetect.steamshine_running(procs)
+        src["steamshine_running"] = running
+        if not running:
+            src["judged_by"] = "none"
             return None
         act = self.read_activity(now)
         if act is not None:
+            src["judged_by"] = "activity"
             busy = gamedetect.activity_streaming(act)
         else:
+            src["judged_by"] = "serverinfo"
             at, busy = self._serverinfo
             if now - at >= 10:
+                si = src["serverinfo"]
+                si["last_try_at"] = now
                 try:
                     busy = bool(self.fetch_serverinfo())
+                    si["last_ok_at"], si["last_error"] = now, None
                 except OSError:
                     busy = False
+                    si["last_error"] = "unreachable"
                 self._serverinfo = (now, busy)
         return gamedetect.Game("steamshine", "steamshine", (), "配信中（SteamShine）") if busy else None
 
@@ -671,8 +708,11 @@ class Supervisor:
             now = self.clock()
             self._ticks += 1
             procs = gamedetect.scan_processes(self.proc_root)
-            found = ((gamedetect.detect_game(self.cfg["game"], self.proc_root, procs) if self.cfg["game"].get("enabled", True) else None)
-                     or self._streaming(procs, now))
+            found = gamedetect.detect_game(self.cfg["game"], self.proc_root, procs) if self.cfg["game"].get("enabled", True) else None
+            if found:
+                self.stream_src["judged_by"] = "proc"
+            else:
+                found = self._streaming(procs, now)
             if found:
                 self.last_game_seen = now
                 self._seen += 1
@@ -712,7 +752,13 @@ class Supervisor:
                 self._stop()
             if self.proc is None:
                 self.restart_swap = False
-                self._start()
+                missing = self.missing_parts(now)
+                if missing:     # 部品が無いうちは起動を試みない（試みても exited:1 を繰り返すだけ）。置かれたら次の確認で起動する
+                    self.server_state, self.last_error = "not_installed", None
+                else:
+                    if self.server_state == "not_installed":
+                        self.server_state = "stopped"
+                    self._start()
             elif self.proc.poll() is not None:
                 code = getattr(self.proc, "returncode", None)
                 self.proc, self.server_state = None, "stopped"   # 次の tick で起こし直す
@@ -795,6 +841,8 @@ class Supervisor:
             return True, "manual"
         if self.server_state == "starting":
             return True, "loading"
+        if self.server_state == "not_installed":
+            return True, "not_installed"
         if self.server_state != "running":
             return True, "server_down"
         return False, None
@@ -823,6 +871,7 @@ class Supervisor:
             "server": {"state": self.server_state, "pid": self.proc.pid if self.proc else None,
                        "loaded": list(self.loaded), "available": list(self.cd_available) if self.cd else sorted(avail),
                        "slots": self.slots,
+                       "missing": list(self._missing[1]) if self.server_state == "not_installed" else [],
                        "last_error": self.last_error},
             "switching": switching[0] if switching else None,
             "switch_cost": {"seconds": sw["switch_cost_seconds"], "hold_seconds": sw["hold_seconds"],
@@ -917,7 +966,8 @@ REASONS = {200: "OK", 202: "Accepted", 400: "Bad Request", 401: "Unauthorized", 
 def busy_body(sup: Supervisor) -> dict:
     st = sup.status()
     msg = {"gaming": "ゲーム中のため使えません", "streaming": "配信中（SteamShine）のため使えません", "manual": "手動で使わない設定です",
-           "loading": "モデルを読み込み中です", "server_down": "推論サーバが動いていません", "power": "電源の操作中です"}.get(st["reason"] or "", "使えません")
+           "loading": "モデルを読み込み中です", "server_down": "推論サーバが動いていません",
+           "not_installed": "推論の部品（llama-swap・llama-server・モデル）がまだ置かれていません", "power": "電源の操作中です"}.get(st["reason"] or "", "使えません")
     return {"error": {"message": msg, "type": "node_busy", "code": st["reason"]}, "status": st}
 
 
@@ -1272,7 +1322,8 @@ class AgentServer:
                                               "child_restarts": [{"at": t, "reason": r} for t, r in sup.child_restarts],
                                               "child_paused_until": sup.child_paused_until,
                                               "ops_running": self.ops_running, "threads": threading.active_count(),
-                                              "uptime_s": round(time.monotonic() - sup.boot_mono, 1), "lkg_marked": sup.lkg_marked})
+                                              "uptime_s": round(time.monotonic() - sup.boot_mono, 1), "lkg_marked": sup.lkg_marked,
+                                              "stream_source": sup.stream_src})
         if p == "/control/power" and m == "POST":
             return self._power(c)
         if p == "/control/update" and m == "POST":
@@ -1746,7 +1797,7 @@ def import_startup_records(cfg: dict) -> None:
         except (OSError, ValueError):
             continue
         if isinstance(rec, dict) and rec.get("event") and not rec.get("reported"):
-            emit(cfg, str(rec["event"])[:40], **{k: v for k, v in rec.items() if k in ("from", "to", "crashes", "reason", "version")})
+            emit(cfg, str(rec["event"])[:40], **{k: v for k, v in rec.items() if k in ("from", "to", "crashes", "reason", "version", "trial", "detail")})
             rec["reported"] = True
             try:
                 with open(p + ".tmp", "w", encoding="utf-8") as f:
@@ -1763,11 +1814,25 @@ def import_startup_records(cfg: dict) -> None:
             pass
 
 
+def note_config_error(cfg: dict, problems: list[str]) -> None:
+    """設定の誤りで止まる（exit 2）ときの記録。理由を run/config-error に JSON の文字列 1 つ（ASCII）で残し（guard.sh recover が recovery.json へ写す）、
+    異常終了の印（run/running）は外す（再起動しても直らない止まり方なので、次の起動を「異常の続き」と数えない）。"""
+    run = os.path.join(os.path.expanduser(cfg["state_dir"]), "run")
+    try:
+        os.makedirs(run, mode=0o700, exist_ok=True)
+        with open(os.path.join(run, "config-error"), "w", encoding="ascii") as f:
+            f.write(json.dumps("; ".join(problems)[:200]) + "\n")
+        os.unlink(os.path.join(run, "running"))
+    except OSError:
+        pass
+
+
 def cmd_run(config_path: str) -> int:
     cfg = load_config(config_path)
     problems = validate_config(cfg)
     if problems:
         print("設定の問題:\n- " + "\n- ".join(problems), file=sys.stderr)
+        note_config_error(cfg, problems)
         return 2
     sup = Supervisor(cfg)
     httpd = build_server(cfg, sup)

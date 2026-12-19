@@ -58,7 +58,14 @@ def make_cfg(tmp: Path, **over) -> dict:
     for n in ("a", "b"):
         if not (models / f"{n}.gguf").exists():
             (models / f"{n}.gguf").write_text("x")
-    base = {"listen_host": "127.0.0.1", "listen_port": 0, "tls": "off", "state_dir": str(tmp / "state"), "models_dir": str(models),
+    bins = tmp / "fakeparts"            # 推論の部品（置いてあれば起動を試みる。置かない試験は over で別の道を指す）
+    bins.mkdir(exist_ok=True)
+    for n in ("llama-swap", "llama-server"):
+        if not (bins / n).exists():
+            (bins / n).write_text("#!/bin/sh\n")
+            (bins / n).chmod(0o755)
+    base = {"swap": {"binary": str(bins / "llama-swap")}, "llama": {"binary": str(bins / "llama-server")},
+            "listen_host": "127.0.0.1", "listen_port": 0, "tls": "off", "state_dir": str(tmp / "state"), "models_dir": str(models),
             "api_key_sha256": hashlib.sha256(KEY.encode()).hexdigest(), "resume_delay": 120, "enter_polls": 2, "poll_interval": 0.1,
             "steamshine": {"conf": str(tmp / "no-such-sunshine.conf")}}
     return nodeagent.deep_merge(copy.deepcopy(nodeagent.DEFAULTS), nodeagent.deep_merge(base, over))
@@ -82,12 +89,12 @@ def read_jsonl(path) -> list[dict]:
 
 def make_fakebin(d: Path) -> Path:
     """偽の systemctl・systemd-run・loginctl・journalctl・timedatectl。呼ばれた引数を $FAKE_LOG へ書くだけ。
-    systemctl is-active は 3（動いていない）。FAKE_WRITE_AGENT_JSON=1 のとき systemctl restart が、新しい版が起きた印（agent.json）を書く。"""
+    systemctl is-active は 3（動いていない）。systemctl show -p Result|ExecMainStatus は FAKE_SHOW_RESULT・FAKE_SHOW_STATUS の値を返す。FAKE_WRITE_AGENT_JSON=1 のとき systemctl restart が、新しい版が起きた印（agent.json）を書く。"""
     d.mkdir(parents=True, exist_ok=True)
     for name in FAKE_NAMES:
         body = '#!/bin/sh\n: "${FAKE_LOG:=/dev/null}"\necho "${0##*/} $*" >> "$FAKE_LOG"\n'
         if name == "systemctl":
-            body += ('case "$*" in\n *is-active*) exit 3 ;;\n *restart*)\n'
+            body += ('case "$*" in\n *is-active*) exit 3 ;;\n *" show "*) case "$*" in *"-p Result"*) echo "${FAKE_SHOW_RESULT:-}" ;; *"-p ExecMainStatus"*) echo "${FAKE_SHOW_STATUS:-}" ;; esac; exit 0 ;;\n *restart*)\n'
                      '  if [ "${FAKE_WRITE_AGENT_JSON:-}" = 1 ]; then\n'
                      '    ver="$(cat "$HOME/controldeck-node/current/VERSION")"\n'
                      '    printf \'{"version":"%s","pid":%s,"started":%s}\\n\' "$ver" "$FAKE_PID" "$(date +%s)" '

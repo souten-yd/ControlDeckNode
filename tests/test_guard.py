@@ -180,11 +180,16 @@ class GuardPreTests(GuardBase):
 
 
 class GuardRecoverTests(GuardBase):
-    def test_recover_rolls_back_and_restarts_unit(self):
-        """目的: recover は lkg へ戻し、偽の systemctl に reset-failed と start（--no-block）を渡す。
-        根拠: 2026-12-19 利用者の依頼（ループで前の版へ完全復帰: StartLimit に達したときの OnFailure）。"""
+    LIMIT = dict(FAKE_SHOW_RESULT="start-limit-hit", FAKE_SHOW_STATUS="1")
+
+    def started(self):
+        return [c for c in self.fake_calls() if "reset-failed" in c or " start " in c]
+
+    def test_recover_rolls_back_trial_version_at_start_limit(self):
+        """目的: StartLimit に達し（Result=start-limit-hit）、いまの版が試用中（lkg と違う）なら、lkg へ設定の控えごと戻し、reset-failed と start（--no-block）を渡す。
+        根拠: 2026-12-19 利用者の依頼（ループで前の版へ完全復帰）。2026-12-19 実機: 戻すのは StartLimit に達した試用中の版だけ。"""
         self.setup_loop(marker=False, crashes=())
-        r = self.guard("recover")
+        r = self.guard("recover", **self.LIMIT)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.link("current"), "releases/1.0.0")
         self.assertEqual(self.conf.read_text(), LKG_CONF)
@@ -194,15 +199,61 @@ class GuardRecoverTests(GuardBase):
         self.assertIn("loop_rollback", [e["kind"] for e in read_jsonl(self.state / "events.jsonl")])
         self.assertEqual(json.loads((self.state / "recovery.json").read_text())["reason"], "start_limit")
 
-    def test_recover_without_lkg_only_reports(self):
-        """目的: lkg が無い・同じ版なら起こさずに start_limit を知らせる（systemctl を呼ばない）。
-        根拠: 2026-12-19 利用者の依頼（ループで前の版へ。戻せないときは無理に起こさない）。"""
+    def test_recover_does_nothing_before_start_limit(self):
+        """目的: StartLimit に達していない（Result が exit-code・signal・watchdog など。古い systemd は失敗のたびに OnFailure が動く）なら、
+          版も設定も recovery.json も出来事も変えず、起こしもしない。
+        根拠: 2026-12-19 実機（systemd 261）: 失敗のたびに recover が動き、StartLimit の前から recovery.json に start_limit と書かれた。"""
+        for result, status in (("exit-code", "1"), ("signal", "9"), ("watchdog", "0"), ("", "")):
+            with self.subTest(result=result):
+                self.setUp()
+                self.setup_loop(marker=False, crashes=())
+                r = self.guard("recover", FAKE_SHOW_RESULT=result, FAKE_SHOW_STATUS=status)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(self.link("current"), "releases/2.0.0")
+                self.assertEqual(self.conf.read_text(), OLD_CONF)
+                self.assertFalse((self.state / "recovery.json").exists())
+                self.assertFalse((self.state / "events.jsonl").exists())
+                self.assertEqual(self.started(), [])
+
+    def test_recover_keeps_non_trial_version_stopped(self):
+        """目的: StartLimit に達しても、いまの版が試用中でない（lkg と同じ版・lkg が無い）なら戻さず・起こさず、
+          start_limit を理由（start_limit）と試用でない印つきで recovery.json と出来事に残す。
+        根拠: 2026-12-19 利用者の依頼（前から入っている版は止めたままにして通知）。"""
+        for lkg in ("2.0.0", None):
+            with self.subTest(lkg=lkg):
+                self.setUp()
+                self.setup_loop(lkg=lkg, marker=False, crashes=())
+                self.guard("recover", **self.LIMIT)
+                self.assertEqual(self.link("current"), "releases/2.0.0")
+                self.assertEqual(self.started(), [])
+                rec = json.loads((self.state / "recovery.json").read_text())
+                self.assertEqual((rec["event"], rec["reason"], rec["trial"]), ("start_limit", "start_limit", False))
+                self.assertIn("start_limit", [e["kind"] for e in read_jsonl(self.state / "events.jsonl")])
+
+    def test_recover_config_error_rolls_back_trial_version(self):
+        """目的: 設定の誤り（Result=exit-code・ExecMainStatus=2）で止まった試用中の版は、StartLimit を待たず lkg へ設定の控えごと戻して起こす。
+          理由は config_error。
+        根拠: 2026-12-19 利用者の依頼（exit 2 は再起動しても直らない。新しい版で設定の形が合わないなら前の版へ）。"""
+        self.setup_loop(marker=False, crashes=())
+        self.guard("recover", FAKE_SHOW_RESULT="exit-code", FAKE_SHOW_STATUS="2")
+        self.assertEqual(self.link("current"), "releases/1.0.0")
+        self.assertEqual(self.conf.read_text(), LKG_CONF)
+        self.assertIn("systemctl --user start --no-block controldeck-node.service", self.fake_calls())
+        rec = json.loads((self.state / "recovery.json").read_text())
+        self.assertEqual((rec["event"], rec["reason"]), ("loop_rollback", "config_error"))
+
+    def test_recover_config_error_non_trial_stays_stopped_with_detail(self):
+        """目的: 設定の誤りで止まった版が試用中でないなら、止めたままにし、start_limit（理由 config_error・詳細つき）を recovery.json と出来事へ残す。
+        根拠: 2026-12-19 利用者の依頼（前の版が無い・前から入っている版は止めたままにして通知。理由を残す）。"""
         self.setup_loop(lkg="2.0.0", marker=False, crashes=())
-        self.guard("recover")
+        (self.state / "run/config-error").write_text(json.dumps("鍵がありません") + "\n")
+        self.guard("recover", FAKE_SHOW_RESULT="exit-code", FAKE_SHOW_STATUS="2")
         self.assertEqual(self.link("current"), "releases/2.0.0")
-        self.assertEqual(self.fake_calls(), [])
-        self.assertEqual(json.loads((self.state / "recovery.json").read_text())["event"], "start_limit")
-        self.assertIn("start_limit", [e["kind"] for e in read_jsonl(self.state / "events.jsonl")])
+        self.assertEqual(self.started(), [])
+        rec = json.loads((self.state / "recovery.json").read_text())
+        self.assertEqual((rec["event"], rec["reason"], rec["detail"]), ("start_limit", "config_error", "鍵がありません"))
+        ev = [e for e in read_jsonl(self.state / "events.jsonl") if e["kind"] == "start_limit"]
+        self.assertEqual(ev[0]["reason"], "config_error")
 
 
 if __name__ == "__main__":
