@@ -39,12 +39,12 @@ ControlDeck ゲートウェイ ──(鍵つき・TLS か WireGuard/Tailscale �
 - `install.sh plan` は GPU（/sys の vendor・device id）を検出して表示し、16GB 向けのモデルの案を出す。
 
 ## 入れ方（ゲーム用 PC で。root では動かさない）
-配るのは**署名つきのパッケージ**（GitHub の別の Release `node-agent-v<版>`。ControlDeck 本体の「最新の Release」には出ない）。
+配るのは**署名つきのパッケージ**（このリポジトリ souten-yd/ControlDeckNode の Release `v<版>`。ControlDeck 本体の Release とは別）。
 中身は実行に要るものだけ（`nodeagent.py`・`gamedetect.py`・`agentops.py`・`guard.sh`・`install.sh`・`README.md`・`CONTRACT.md`・`VERSION`）。試験・packaging は入っていない。
 
 ### 1 行で取って・確かめて・入れる
 ```
-V=0.1.0; B=https://github.com/souten-yd/ControlDeck/releases/download/node-agent-v$V; D=$(mktemp -d) && cd "$D" \
+V=0.1.0; B=https://github.com/souten-yd/ControlDeckNode/releases/download/v$V; D=$(mktemp -d) && cd "$D" \
  && for f in controldeck-node-agent-$V.tar.gz{,.manifest.json,.manifest.sig} SHA256SUMS install.sh; do curl -fsSLO --proto '=https' "$B/$f"; done \
  && sha256sum -c SHA256SUMS && bash install.sh install-pkg controldeck-node-agent-$V.tar.gz --host <待ち受けの IP> --port 8791
 ```
@@ -61,7 +61,7 @@ V=0.1.0; B=https://github.com/souten-yd/ControlDeck/releases/download/node-agent
 ./install.sh plan                                           # llama.cpp・llama-swap・モデルの取得の手順（表示だけ）
 CONTROLDECK_ALLOW_FETCH=1 ./install.sh fetch <llama.cpp の zip の URL> <llama-swap の tar.gz の URL>   # 利用者の許可を得てから
 ```
-- 展開済みのフォルダ（リポジトリの `node-agent/`）から署名なしで入れる開発用: `./install.sh install ...`。公開鍵が空の install.sh で署名なしを試すだけなら `CONTROLDECK_NODE_ALLOW_UNSIGNED=1`（SHA256SUMS の照合だけ・警告つき）。
+- 展開済みのフォルダ（このリポジトリの直下）から署名なしで入れる開発用: `./install.sh install ...`。公開鍵が空の install.sh で署名なしを試すだけなら `CONTROLDECK_NODE_ALLOW_UNSIGNED=1`（SHA256SUMS の照合だけ・警告つき）。
 - **取得とモデルの転送は利用者の許可を得てから**。推論 PC から LAN で写す（`rsync -avP`）・外から取る（Hugging Face の公開モデルだけ）手順は `plan` に出る。
 - 起動は `systemd --user`（`WantedBy=default.target`）。Game Mode（gamescope-session の自動ログイン）でログインすると user の systemd が立ち、そこで動く（SteamShine と同じ）。
   **lingering は既定で有効にしない**（有効にすると SteamShine など同じ利用者の unit もログイン前に起きてしまう。SteamShine は linger を使わない決まり）。ログイン前から動かしたいときだけ `--linger`（steamshine.service があれば有効にしない）。
@@ -145,12 +145,19 @@ systemd-inhibit --list          # Steam・ゲーム中の inhibitor
 ## パッケージを作る・Release する（開発側）
 版は `nodeagent.py` の `__version__` の 1 か所だけ（書き換えてコミットしてから）。
 ```
-./deck.sh node-agent package [--version X]                 # dist/node-agent/ に tar.gz・SHA256SUMS・install.sh・manifest・署名。鍵が無ければ署名なしで作り警告（Release には使えない）
-./deck.sh node-agent package --release [--notes F] [--dry-run]   # 署名ありだけ。gh release create node-agent-v<版> -R souten-yd/ControlDeck --latest=false（本体の最新を奪わない）
+./deck.sh node-agent package [--version X]                 # dist/node-agent/（ControlDeckNode の写しの下）に tar.gz・SHA256SUMS・install.sh・manifest・署名。鍵が無ければ署名なしで作り警告（Release には使えない）
+./deck.sh node-agent package --release [--notes F] [--dry-run]   # 署名ありだけ。gh release create v<版> -R souten-yd/ControlDeckNode
 ```
 - 作りは再現できる（並び・時刻・持ち主を固定）。署名・確認は openssl の CLI（cryptography に頼らない）。署名は manifest（`{"name","version","sha256","size"}` を並べ替えた 1 行の JSON）への Ed25519（base64）。Add-on（Noesis の `sign.py`・`release_bundle.py` の署名の確認）と同じやり方で、署名のあとに `install.sh` の公開鍵で検証し、鍵の取り違えなら失敗にする。
 - **署名の鍵**（2026-12-03 に利用者の許可を得て作成。中身は読まない・出さない。公開鍵 `+/bIMf0ynP9A86jhaJn+wZmV4TYEdcpnri9rHwjvOQQ=`）: 置き場は他の鍵と同じ `~/.keys/node-agent-release.pem`（0600。`NODE_AGENT_SIGNING_KEY` で変えられる）。作り方: `umask 077; openssl genpkey -algorithm ed25519 -out ~/.keys/node-agent-release.pem`。
   公開鍵（秘密ではない）の base64 は `openssl pkey -in ~/.keys/node-agent-release.pem -pubout -outform DER | tail -c 32 | base64` で出せる。それを `install.sh` の `PUBLIC_KEY_B64` と、この README に書いてコミットする。ControlDeck の `trusted-catalog.json` には入れない（Add-on ではなく、本体が取り込む物ではないため）。
+
+## 古い版（ControlDeck の `node-agent-v0.1.0`）からの移り方
+2026-12-19 に代理を ControlDeck のリポジトリから souten-yd/ControlDeckNode へ移した。配り先とタグが変わった（`node-agent-v<版>` → `v<版>`）。
+- 旧 Release（souten-yd/ControlDeck の `node-agent-v0.1.0`）は消さずに残してある。入っている版はそのまま動く（設定・鍵・証明書・モデルは同じ場所。移す作業は要らない）。
+- 新しい版（0.2.0 以降）は、上の「1 行で取って・確かめて・入れる」の URL（ControlDeckNode の Release）から入れる。`install.sh` と署名の公開鍵（`PUBLIC_KEY_B64`）は旧版と同じなので、入れ直しでも設定は引き継がれる（`install-pkg` は版ごとに置き、前の版を残す）。
+- ControlDeck からの遠隔の更新（`./deck.sh node <名前> deploy`）は、ControlDeck の `deck.sh node-agent package` が ControlDeckNode の手元の写し（環境変数 `CONTROLDECK_NODE_REPO`・既定 `/data1tb/ControlDeck/ControlDeckNode`）の `dist/` に作った物を送る。
+- 旧版（0.1.0）の入れ直しに `install.sh` を使う場合は、新しい Release の `install.sh` を取って使う（手順は上と同じ）。
 
 ## 確かめ方
 ```
@@ -204,5 +211,5 @@ curl -sk -H "Authorization: Bearer <鍵>" https://<IP>:8791/v1/models
 ~/controldeck-node/current/install.sh uninstall --purge    # ~/controldeck-node・設定・状態を全部消す
 ```
 ## 試験
-`python3 -m unittest discover -s node-agent/tests -t node-agent`（標準ライブラリだけ。ControlDeck の backend に頼らない。/proc・/sys の模擬の木・模擬の上流・偽の systemctl を使い、ゲーム用 PC・本物の電源・systemd には触れない）。
-ControlDeck 側の約束の試験は `backend/tests/test_node_ops.py`（見本 `tests/contract_examples.json` と同じ中身の写しを使う）。
+`python3 -m unittest discover -s tests -t .`（標準ライブラリだけ。ControlDeck の backend に頼らない。/proc・/sys の模擬の木・模擬の上流・偽の systemctl を使い、ゲーム用 PC・本物の電源・systemd には触れない）。
+ControlDeck 側の約束の試験は ControlDeck の `backend/tests/test_node_ops.py`（見本 `tests/contract_examples.json` と同じ中身の写し `backend/tests/fixtures/node_agent_contract.json` を使う）。写しが同じ中身かは `tests/test_contract_fixture.py` が見る（ControlDeck の写しの場所は環境変数 `CONTROLDECK_REPO`・既定は無し。未指定か無ければ飛ばす）。

@@ -1,4 +1,4 @@
-# AGENTS.md — ControlDeckNode（ノードの代理）の開発の決まり（下書き 2026-12-19）
+# AGENTS.md — ControlDeckNode（ノードの代理）の開発の決まり（2026-12-19 に ControlDeck から独立）
 
 このリポジトリで作業する AI エージェント・開発者向けの決まり。ControlDeck の `AGENTS.md`・`CLAUDE.md` の決まりを踏襲し（利用者の決まり 2026-12-19「開発ルールは ControlDeck などを踏襲して」）、代理に固有の決まりを足す。
 迷ったら ControlDeck の AGENTS.md を正とする。ここに書いていない共通の決まりも、ControlDeck と同じに扱う。
@@ -21,8 +21,9 @@ ControlDeck との約束（API・鍵・証明書・出来事・診断の形）�
 - **再発明しない**: llama-swap・systemd（Restart・WatchdogSec・StartLimit・OnFailure・systemd-run）・openssl の CLI など既存の物を先に使う。ControlDeck 側の仕組み（健康確認・掲示板の送り箱・通知・監査）を代理に作り直さない。不具合は外の事例と対策を調べて直す。
 - **問題の台帳**: 根本の問題・急ぎの問題・すぐ直せない問題は `docs/ISSUES.md`（作る）に記録し、直したら閉じる。直したら、それを検知する診断（/diag の warnings・出来事）も足す。
 - **マージと Release の常設の承認**: 関門（試験・実機で確かめられる範囲）を通したら、尋ねずにマージ → Release まで進め、何を変えたか・未検証の点を事後に報告する（ControlDeck の 2026-11-21・12-06 の常設の承認を引き継ぐ）。外からの取得・本番のデータの変更は、これまでどおり了承を得る。
-- **Release のタグの名前（案）**: 案 A＝これまでの `node-agent-v<版>` を引き継ぐ（ControlDeck の Release に既にある版と続き番号になり、install.sh の 1 行の手順・ControlDeck の `package_files` の名前と変わらない）。案 B＝新しいリポジトリでは `v<版>`（GitHub の慣習・releases/latest がそのまま使える）。
-  **勧めは案 B**（このリポジトリの Release は代理だけなので「本体の latest を奪う」心配が無くなる）。移すときに README の 1 行の手順の URL とタグ名を変え、ControlDeck 側の `dist/node-agent` の名前（`controldeck-node-agent-<版>.tar.gz`）は変えない。利用者の判断を待つ。
+- **Release のタグは `v<版>`**（利用者の決定 2026-12-19）。版の置き場は `nodeagent.py` の `__version__` の 1 か所。`./deck.sh node-agent package --release`（ControlDeck 側の入口。ControlDeckNode の手元の写し `/data1tb/ControlDeck/ControlDeckNode` か環境変数 `CONTROLDECK_NODE_REPO` を使う）か、直接 `python3 packaging/package.py --require-signature` で署名つきのパッケージを作り、`gh release create v<版> -R souten-yd/ControlDeckNode` で添える。旧 Release（ControlDeck の `node-agent-v0.1.0`）は消さない。
+- **引き継ぎ・台帳・自動化**: 短い引き継ぎは [CLAUDE.md](CLAUDE.md)、問題の台帳は [docs/ISSUES.md](docs/ISSUES.md)。ControlDeck 側との約束（`tests/contract_examples.json` と ControlDeck の `backend/tests/fixtures/node_agent_contract.json`）は同じ中身に保ち、約束を変える PR は両方を組で直す（`tests/test_contract_fixture.py` が見る）。
+- **PR とブランチ**: main へ直接 push しない。作業ブランチ → 関門 → PR。本番に入っている物（実機のゲーム用 PC）には pull せず、署名つきの Release と install.sh（または ControlDeck からの遠隔の更新）だけで入れ替える。
 
 ## 代理に固有の決まり
 - **標準ライブラリだけ・超軽量**: SteamOS 標準の python3 で動く。pip で足さない。芯（常に動く物）は 1 本の selectors の輪＋見張りの 1 本。接続ごとのスレッドを作らない。
@@ -37,6 +38,6 @@ ControlDeck との約束（API・鍵・証明書・出来事・診断の形）�
 - **署名の鍵の置き場所**: 秘密鍵は `~/.keys/node-agent-release.pem`（0600・`NODE_AGENT_SIGNING_KEY` で変えられる）。**中身を読まない・出さない・コピーしない**（openssl に渡すだけ）。公開鍵は `install.sh` の `PUBLIC_KEY_B64` と README に書く（秘密ではない）。鍵を作り直すときは利用者の許可を得る。
 
 ## 試験と関門
-- `python3 -m unittest discover -s tests -t .`（このリポジトリの直下で）。偽の /proc・/sys・偽の systemctl を使い、本物の電源・systemd・ネットワークの外へ触れない。
-- 約束を変えたら `tests/contract_examples.json` と ControlDeck 側の写し（`backend/tests/fixtures/node_agent_contract.json`）の両方を同じ PR の組で直す。
+- `python3 -m unittest discover -s tests -t .`（このリポジトリの直下で。標準ライブラリだけ・約 133 本）。これが関門。偽の /proc・/sys・偽の systemctl を使い、本物の電源・systemd・ネットワークの外へ触れない。
+- 約束を変えたら `tests/contract_examples.json` と ControlDeck 側の写し（`backend/tests/fixtures/node_agent_contract.json`）の両方を組で直す（先にこちらの CONTRACT.md）。
 - 実機（ゲーム用 PC）で確かめた・確かめていないを報告に分けて書く。実機の手順は README「実機で確かめる手順」。

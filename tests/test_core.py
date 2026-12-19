@@ -1,4 +1,4 @@
-"""SteamOS ゲーム用 PC の「ノードの代理」（node-agent/）の芯の試験（backend/tests/test_node_agent.py から移した 15 本）。この機械で模擬（/proc・/sys の木・模擬の上流）。
+"""SteamOS ゲーム用 PC の「ノードの代理」の芯の試験（backend/tests/test_node_agent.py から移した 15 本）。この機械で模擬（/proc・/sys の木・模擬の上流）。
 
 目的: ゲーム中を取り違えない（Steam の画面・ダウンロード・Steam の道具は「ゲーム中」ではない）こと、ゲーム中は
   busy（gaming）にして新しい依頼を 503 で断り、走っている依頼を中断して llama-swap を止めること、終わって resume_delay の後に復帰すること、

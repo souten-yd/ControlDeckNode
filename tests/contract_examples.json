@@ -1,5 +1,5 @@
 {
-  "_note": "ControlDeck とノードの代理（node-agent）の約束の見本。正本は node-agent/CONTRACT.md。node-agent/tests/contract_examples.json と同じ中身に保つ（同じリポジトリにある間は backend/tests/test_node_contract.py が突き合わせる）。",
+  "_note": "ControlDeck とノードの代理（node-agent）の約束の見本。正本はこのリポジトリの CONTRACT.md。ControlDeck の backend/tests/fixtures/node_agent_contract.json と同じ中身（この _note を除く）に保つ（tests/test_contract_fixture.py が突き合わせる）。",
   "schema": "controldeck-node/1",
   "status": {"schema": "controldeck-node/1",
              "node": {"id": "steamos-pc", "kind": "steamos-vulkan", "agent_version": "0.2.0"},
