@@ -34,7 +34,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gamedetect  # noqa: E402
 
-__version__ = "0.3.1"  # 版の置き場はここ 1 か所（packaging/package.py と Release のタグ v<版> がこれを読む）
+__version__ = "0.4.0"  # 版の置き場はここ 1 か所（packaging/package.py と Release のタグ v<版> がこれを読む）
 def _installed_version() -> str:
     """版のフォルダの VERSION（パッケージが書く。開発用の版 <版>-dev.<時刻> もここ）。無ければ __version__。"""
     try:
@@ -88,12 +88,16 @@ DEFAULTS: dict = {
     "trusted_tunnel": False,                  # WireGuard/Tailscale の中だけで聞くとき true（TLS なしを許す）
     "allowed_peers": [],                      # 許す接続元の CIDR の並び（例 ["192.168.68.200/32", "100.64.0.0/10"]）。空は絞らない。loopback は常に許す
     "state_dir": "~/.local/share/controldeck-node",
+    "allow_introductions": True,              # 機器が別の機器を紹介してよいか（紹介の口は次の版。いまは表示だけ）
+    "ctl_sock": "",                           # 手元の操作口（unix socket）。空なら $XDG_RUNTIME_DIR/controldeck-node/ctl.sock（無ければ state_dir/run/ctl.sock）
     "api_key_sha256": "",
     "poll_interval": 2.0,
     "resume_delay": 120.0,
     "enter_polls": 2,                         # 何回続けて見えたら「ゲーム中」にするか
     "start_timeout": 600.0,                   # モデルの読み込みの上限
     "stop_timeout": 15.0,
+    # ゲーム・配信に GPU を明け渡す手順（検出から SIGKILL まで）。推論の子に保存すべき状態は無い（プロセスが終われば VRAM は戻る）
+    "yield": {"scan_s": 0.5, "unload_timeout_s": 0.5, "term_wait_s": 1.0},
     "gpu_vendor": "auto",
     "upstream_timeout": 3600,
     "lkg_after_s": 300,                       # この時間、芯が健康に回り続けたら「最後に正常だった版」とする
@@ -316,6 +320,216 @@ def key_ok(cfg: dict, header: str | None) -> bool:
     return hmac.compare_digest(given, cfg["api_key_sha256"])
 
 
+# ---------------------------------------------------------------- ペアリング（CONTRACT.md 1.1 節。controldeck-node-pair/1）
+PAIR_SCHEMA = "controldeck-node-pair/1"
+PAIR_WINDOW_S = 600.0            # 窓が開いている時間（10 分）
+PAIR_MAX_FAILS = 5               # 同じ窓で何回誤ったら閉じるか
+PAIR_IP_FAILS = 8                # 同じ IP の誤りの上限（PAIR_IP_WINDOW_S のうち）
+PAIR_IP_WINDOW_S = 600.0
+PAIR_ALL_FAILS = 20              # 全体（IP を問わない）の誤りの上限（PAIR_IP_WINDOW_S のうち）。超えたらその窓を閉じる
+PAIR_BODY_MAX = 4096
+
+
+def ctl_path(cfg: dict) -> str:
+    """手元の操作口（unix socket）の場所。設定 ctl_sock → $XDG_RUNTIME_DIR/controldeck-node/ctl.sock → state_dir/run/ctl.sock。webui.py も同じ規則。"""
+    if cfg.get("ctl_sock"):
+        return os.path.expanduser(str(cfg["ctl_sock"]))
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg:
+        return os.path.join(xdg, "controldeck-node", "ctl.sock")
+    return state_path(cfg, "run", "ctl.sock")
+
+
+def new_pair_code() -> str:
+    """6 桁（一様。os.urandom の剰余の偏りを捨てて 10**6 で割る）。"""
+    while True:
+        n = int.from_bytes(os.urandom(4), "big")
+        if n < 4294 * 10**6:
+            return f"{n % 10**6:06d}"
+
+
+def short_fingerprint(sha256_hex: str) -> str:
+    """証明書の sha256 の先頭 8 バイトをコロン区切りの大文字で（openssl の表示と同じ並び）。"""
+    h = (sha256_hex or "").upper()
+    return ":".join(h[i:i + 2] for i in range(0, 16, 2)) if len(h) >= 16 else ""
+
+
+class PairState:
+    """ペアの窓。番号・保留の鍵（sha256）・誤りの数は芯のメモリだけに持つ（ファイル・ログへは出さない）。"""
+
+    def __init__(self, clock=time.monotonic) -> None:
+        self.clock = clock
+        self.code: str | None = None          # 受け付け中の番号（使用済み・閉じたら None）
+        self.role = "user"                    # この窓でつなぐ機器の役割
+        self.expires = 0.0
+        self.fails = 0
+        self.pending: dict | None = None      # 保留の機器 {id,name,key_sha256,role,...}（confirm で本採用）
+        self.ip_fails: dict[str, list[float]] = {}
+        self.all_fails: list[float] = []      # 全体の誤り（IP を問わない）
+
+    @property
+    def pending_sha(self) -> str | None:
+        return self.pending["key_sha256"] if self.pending else None
+
+    def tick(self) -> None:
+        now = self.clock()
+        if now >= self.expires:
+            self.code = None
+            self.pending = None
+        for ip in [i for i, ts in self.ip_fails.items() if not [t for t in ts if now - t < PAIR_IP_WINDOW_S]]:
+            del self.ip_fails[ip]
+        self.all_fails = [t for t in self.all_fails if now - t < PAIR_IP_WINDOW_S]
+
+    def accepting(self) -> bool:
+        return self.code is not None and self.clock() < self.expires
+
+    def remaining(self) -> int:
+        return max(0, int(self.expires - self.clock())) if (self.code is not None or self.pending) else 0
+
+    def open(self, role: str = "user") -> str:
+        """窓を開く（前の番号・保留の鍵は無効）。新しい番号を返す。"""
+        self.code = new_pair_code()
+        self.role = role
+        self.expires = self.clock() + PAIR_WINDOW_S
+        self.fails = 0
+        self.pending = None
+        return self.code
+
+    def close(self) -> None:
+        self.code = None
+        self.pending = None
+        self.expires = 0.0
+
+    def ip_limited(self, ip: str) -> bool:
+        now = self.clock()
+        recent = [t for t in self.ip_fails.get(ip, ()) if now - t < PAIR_IP_WINDOW_S]
+        if recent:
+            self.ip_fails[ip] = recent
+        return len(recent) >= PAIR_IP_FAILS
+
+    def note_fail(self, ip: str) -> int:
+        """誤りを数える。窓の誤りの数を返す（窓の上限・全体の上限で窓を閉じる）。"""
+        now = self.clock()
+        if len(self.ip_fails) >= 256 and ip not in self.ip_fails:
+            self.ip_fails.clear()               # 溜め込まない
+        self.ip_fails.setdefault(ip, []).append(now)
+        self.all_fails = [t for t in self.all_fails if now - t < PAIR_IP_WINDOW_S][-PAIR_ALL_FAILS:] + [now]
+        self.fails += 1
+        if self.fails >= PAIR_MAX_FAILS or len(self.all_fails) >= PAIR_ALL_FAILS:
+            self.close()
+        return self.fails
+
+    def check_code(self, given: str) -> bool:
+        import hmac
+
+        return self.code is not None and hmac.compare_digest(str(given).encode(), self.code.encode())
+
+    def check_pending(self, key_header: str | None) -> bool:
+        import hashlib
+        import hmac
+
+        if not self.pending or self.clock() >= self.expires:
+            return False
+        if not key_header or not key_header.lower().startswith("bearer "):
+            return False
+        return hmac.compare_digest(hashlib.sha256(key_header[7:].strip().encode()).hexdigest(), self.pending["key_sha256"])
+
+
+# ---------------------------------------------------------------- 機器ごとの鍵の一覧（clients。CONTRACT.md 1.2 節）
+ROLES = ("primary", "controller", "user")
+CLIENTS_MAX = 16
+# 役割ごとに許す口（/control/* の遠隔操作は役割で分ける）。user は推論と状態の確認だけ・controller は加えて診断と出来事の読み・primary は全部
+ROLE_OPEN = {"user": ("/health", "/status"), "controller": ("/health", "/status", "/diag", "/control/events")}
+
+
+def role_allows(role: str, method: str, path: str) -> bool:
+    if role == "primary":
+        return True
+    if path == "/v1" or path.startswith("/v1/"):
+        return True
+    return method == "GET" and path in ROLE_OPEN.get(role, ())
+
+
+def clients_path(cfg: dict) -> str:
+    return state_path(cfg, "clients.json")
+
+
+def new_client(name: str, key_sha256: str, role: str) -> dict:
+    return {"id": "c-" + os.urandom(4).hex(), "name": str(name)[:64], "key_sha256": key_sha256, "role": role,
+            "paired_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "last_used_at": None, "introduced_by": None, "introduced_at": None}
+
+
+def public_client(c: dict) -> dict:
+    """鍵の sha256 を含めない形（一覧・画面・遠隔の応答用）。"""
+    return {k: c.get(k) for k in ("id", "name", "role", "paired_at", "last_used_at", "introduced_by", "introduced_at")}
+
+
+def save_clients(cfg: dict, clients: list[dict]) -> None:
+    path = clients_path(cfg)
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = path + ".new"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({"schema": "controldeck-node-clients/1", "clients": clients}, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def load_clients(cfg: dict) -> list[dict]:
+    """鍵の一覧を読む。無ければ設定の api_key_sha256 を primary（「既存の司令塔」）の 1 件として引き継ぐ（登録済みの機器を切らない）。
+    設定の api_key_sha256 は primary の鍵の写し（genkey で回し替えると primary の鍵が替わる）。primary は常に 1 台だけ。"""
+    lst: list[dict] = []
+    existed = False
+    try:
+        with open(clients_path(cfg), encoding="utf-8") as f:
+            data = json.load(f)
+        existed = True
+        for c in data.get("clients", []):
+            if isinstance(c, dict) and c.get("id") and c.get("key_sha256") and c.get("role") in ROLES:
+                lst.append({"introduced_by": None, "introduced_at": None, "last_used_at": None, **c})
+    except (OSError, ValueError, AttributeError):
+        pass
+    changed = not existed
+    sha = cfg.get("api_key_sha256") or ""
+    prim = [c for c in lst if c["role"] == "primary"]
+    for extra in prim[1:]:
+        extra["role"] = "controller"
+        changed = True
+    if sha:
+        if not prim:
+            match = [c for c in lst if c["key_sha256"] == sha]
+            if match:
+                match[0]["role"] = "primary"
+            else:
+                lst.append(new_client("既存の司令塔", sha, "primary"))
+            changed = True
+        elif prim[0]["key_sha256"] != sha:
+            prim[0]["key_sha256"] = sha
+            changed = True
+    if changed:
+        try:
+            save_clients(cfg, lst)
+        except OSError:
+            pass
+    return lst
+
+
+def write_config_key(cfg: dict, key_sha256: str) -> None:
+    """設定ファイルの api_key_sha256 だけを入れ替える（0600・一時ファイルから置き換え）。失敗は OSError。"""
+    path = cfg.get("_config_path")
+    if not path:
+        return
+    raw = {}
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+    raw["api_key_sha256"] = key_sha256
+    tmp = path + ".new"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(raw, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
 # ---------------------------------------------------------------- 状態のファイル（出来事・監査）
 def state_path(cfg: dict, *parts: str) -> str:
     return os.path.join(os.path.expanduser(cfg["state_dir"]), *parts)
@@ -516,6 +730,12 @@ class Supervisor:
         self.tick_beat = time.monotonic()
         self.lkg_marked = False
         self.detached: list = []                    # 手を離した操作の処理（終わったら回収する）
+        # 実運転（cmd_run が True にする）: 子がいる間だけ /proc を yield.scan_s ごとに見る・明け渡しは別のスレッドで（tick と見張りを止めない）。
+        # 試験は既定（False）のまま、tick が同期で最後まで進む形で確かめる
+        self.realtime = False
+        self._stopper: threading.Thread | None = None
+        self._detect_mono = 0.0
+        self.last_yield: dict | None = None         # 最後の明け渡し（/diag）: 検出→子の終了の秒・TERM/KILL の時刻
 
     # ---- 手動の使わない
     @property
@@ -547,7 +767,9 @@ class Supervisor:
         return http_get_raw(self.cfg["swap"]["port"], path, timeout)
 
     def http_get_post(self, path: str) -> None:
-        http_get_raw(self.cfg["swap"]["port"], path, 3.0, method="POST")
+        http_get_raw(self.cfg["swap"]["port"], path, self._post_timeout, method="POST")
+
+    _post_timeout = 3.0
 
     def _tick_gateway(self, now: float) -> None:
         """controldeck: ゲートウェイの /status が読めれば running。読めない回数が限度を超えたら server_down（起こし直しはしない＝ControlDeck のもの）。"""
@@ -624,29 +846,99 @@ class Supervisor:
         os.makedirs(self.state_dir, exist_ok=True)
         return os.path.join(self.state_dir, "llama-server.log")
 
-    def _stop(self) -> None:
-        p = self.proc
+    def _descendants(self, root_pid: int) -> list[int]:
+        """root_pid の子孫（/proc の ppid をたどる）。本物の /proc のときだけ（試験の模擬の木には本物のプロセスが対応しない）。"""
+        if self.proc_root != "/proc":
+            return []
+        procs = gamedetect.scan_processes("/proc")
+        kids: dict[int, list[int]] = {}
+        for q in procs:
+            kids.setdefault(q.ppid, []).append(q.pid)
+        out, todo = [], [root_pid]
+        while todo:
+            for k in kids.get(todo.pop(), ()):
+                if k not in out:
+                    out.append(k)
+                    todo.append(k)
+        return out
+
+    @staticmethod
+    def _alive(pid: int) -> bool:
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+        except (OSError, IndexError):
+            return False
+
+    def _kill_tree(self, p, sig: int, kids: list[int]) -> None:
+        try:
+            os.killpg(p.pid, sig)
+        except (OSError, AttributeError):
+            try:
+                p.send_signal(sig)
+            except (OSError, AttributeError):
+                pass
+        for k in kids:                       # プロセスグループの外へ出た子孫（llama-swap の下の llama-server など）
+            try:
+                os.kill(k, sig)
+            except OSError:
+                pass
+
+    def _yield_child(self, reason: str) -> None:
+        """ゲーム・配信・電源のために推論の子を手早く止める。実運転では別のスレッドで行い、tick と見張り（watchdog）を止めない。"""
+        if self.proc is None:
+            return
+        if not self.realtime:
+            return self._stop(fast=True, reason=reason)
+        if self._stopper is not None and self._stopper.is_alive():
+            return
         self.server_state = "stopping"
+        self._stopper = threading.Thread(target=self._stop, kwargs={"fast": True, "reason": reason}, daemon=True, name="yield")
+        self._stopper.start()
+
+    def _stop(self, fast: bool = False, reason: str = "") -> None:
+        """推論の子を止める。fast: 検出→unload（短い時間切れ）→SIGTERM→term_wait_s 後に SIGKILL（子孫まで）。通常は stop_timeout まで TERM を待つ。"""
+        t0 = self._detect_mono if (fast and self._detect_mono) else time.monotonic()
+        p = self.proc
+        if not (fast and threading.current_thread() is not threading.main_thread()):
+            self.server_state = "stopping"
+        marks: dict = {}
+        killed = False
         if p is not None and p.poll() is None:
+            yc = self.cfg["yield"]
+            kids = self._descendants(p.pid) if fast else []
+            if fast:
+                self._post_timeout = float(yc["unload_timeout_s"])
             try:   # 先に全モデルを外させる（子の llama-server まで確実に止める）。届かなくても続ける
                 self.http_get_post("/api/models/unload")
             except (OSError, AttributeError):
                 pass
-            try:
-                os.killpg(p.pid, signal.SIGTERM)
-            except (OSError, AttributeError):
-                p.terminate()
-            deadline = time.monotonic() + self.cfg["stop_timeout"]
-            while p.poll() is None and time.monotonic() < deadline:
-                time.sleep(0.1)
-            if p.poll() is None:  # TERM で止まらなければ KILL（自分の子だけ）
+            finally:
+                self._post_timeout = 3.0
+            marks["unload_s"] = round(time.monotonic() - t0, 3)
+            self._kill_tree(p, signal.SIGTERM, kids)
+            marks["term_s"] = round(time.monotonic() - t0, 3)
+            wait = float(yc["term_wait_s"]) if fast else float(self.cfg["stop_timeout"])
+            deadline = time.monotonic() + wait
+            step = 0.02 if fast else 0.1
+            while time.monotonic() < deadline and (p.poll() is None or any(self._alive(k) for k in kids)):
+                time.sleep(step)
+            if p.poll() is None or any(self._alive(k) for k in kids):  # TERM で止まらなければ KILL（自分の子と子孫だけ）
+                killed = True
+                self._kill_tree(p, signal.SIGKILL, kids)
+                marks["kill_s"] = round(time.monotonic() - t0, 3)
                 try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except (OSError, AttributeError):
-                    p.kill()
-                p.wait(timeout=5)
-        self.proc, self.server_state = None, "stopped"
-        self.loaded, self.switched_at, self.slots = (), 0.0, None
+                    p.wait(timeout=5)
+                except Exception:  # noqa: BLE001 - 回収できなくても続ける
+                    pass
+        with self.lock:
+            self.proc, self.server_state = None, "stopped"
+            self.loaded, self.switched_at, self.slots = (), 0.0, None
+        if fast and p is not None:
+            total = round(time.monotonic() - t0, 3)
+            self.last_yield = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "reason": reason, "total_s": total, "killed": killed, **marks}
+            emit(self.cfg, "child_yielded", reason=reason, total_s=total, killed=killed, **marks)
+            print(f"yield: reason={reason} total_s={total} killed={killed} {marks}", file=sys.stderr, flush=True)
 
     def refresh_loaded(self, now: float) -> bool:
         """llama-swap の /running から読み込み済みを知る。集合が変わったら切り替えの時刻を記録する。答えたら True。"""
@@ -776,7 +1068,10 @@ class Supervisor:
     def next_wait(self) -> float:
         """次の tick までの待ち。SteamShine の状態の口が読めている間だけ activity_poll_s（既定 1 秒）、ほかは poll_interval。"""
         poll = float(self.cfg["poll_interval"])
-        return min(poll, float(self.cfg["steamshine"].get("activity_poll_s", 1.0))) if self._fast else poll
+        wait = min(poll, float(self.cfg["steamshine"].get("activity_poll_s", 1.0))) if self._fast else poll
+        if self.realtime and self.proc is not None and self.game is None:     # 子がいる間だけ速く見る（いなければ増やさない）
+            wait = min(wait, float(self.cfg["yield"]["scan_s"]))
+        return wait
 
     def _light_tick(self, now: float) -> bool:
         """SteamShine の状態の口だけを 1 秒おきに読む軽い回。/proc の走査・推論の見張りなどは poll_interval ごとの重い回のまま。
@@ -787,11 +1082,22 @@ class Supervisor:
             return False
         return not (gamedetect.activity_streaming(act) and self.game is None)
 
+    def _quick_game_scan(self) -> bool:
+        """確かな印（reaper SteamLaunch AppId=…）が見えたら True。弱い印（名前の一致など）は重い回の enter_polls に任せる。"""
+        found = gamedetect.detect_game({**self.cfg["game"], "extra_game_patterns": [], "fdinfo": {"enabled": False}}, self.proc_root)
+        return found is not None and found.source == "reaper"
+
     def tick(self) -> None:
         with self.lock:
             now = self.clock()
-            if self._fast and self._full_at and now - self._full_at < float(self.cfg["poll_interval"]) * 0.9 and self._light_tick(now):
-                return
+            scan_fast = self.realtime and self.proc is not None and self.game is None and self.cfg["game"].get("enabled", True)
+            if (self._fast or scan_fast) and self._full_at and now - self._full_at < float(self.cfg["poll_interval"]) * 0.9:
+                go_full = self._fast and not self._light_tick(now)
+                # 子が動いている間だけ /proc を yield.scan_s ごとに見る（reaper の印が見えたらすぐ重い回へ。子がいなければ増やさない）
+                if not go_full and scan_fast:
+                    go_full = self._quick_game_scan()
+                if not go_full:
+                    return
             self._full_at = now
             self._ticks += 1
             procs = gamedetect.scan_processes(self.proc_root)
@@ -803,15 +1109,18 @@ class Supervisor:
             if found:
                 self.last_game_seen = now
                 self._seen += 1
-                if self.game is None and (self._seen >= self.cfg["enter_polls"] or self.stream_src["judged_by"] == "activity" and found.source == "steamshine"):
-                    # 状態の口の starting・active は確かな知らせなので enter_polls を待たずにすぐ外し始める（enter_polls は /proc の取り違えを防ぐ物）
+                if self.game is None and (self._seen >= self.cfg["enter_polls"] or found.source == "reaper"
+                                          or self.stream_src["judged_by"] == "activity" and found.source == "steamshine"):
+                    # reaper SteamLaunch の印・状態の口の starting・active は確かな知らせなので enter_polls を待たずにすぐ外し始める
+                    # （enter_polls は名前の一致などの弱い印の取り違えを防ぐ物）
+                    self._detect_mono = time.monotonic()
                     self.game, self.game_since = found, now
                     emit(self.cfg, "streaming_start" if found.source == "steamshine" else "game_start",
                          app_id=found.app_id, name=found.name)
                     # 新しい依頼を断る（status が busy になる）→ 走っている依頼を中断 → llama-swap を止めて VRAM と RAM を返す
                     self.inflight.abort_all("streaming" if found.source == "steamshine" else "gaming")
                     if self.proc is not None:
-                        self._stop()
+                        self._yield_child("streaming" if found.source == "steamshine" else "gaming")
                 elif self.game is not None:
                     self.game = found
             else:
@@ -828,10 +1137,14 @@ class Supervisor:
                 return
             want = self.game is None and not self.manual_disabled() and not powering and now >= self.child_paused_until
             if not want:
-                if self.proc is not None:
+                if self.proc is not None and not (self._stopper is not None and self._stopper.is_alive()):
                     if self.manual_disabled() and self.game is None:
                         self.inflight.abort_all("manual")
-                    self._stop()
+                    if self.game is not None or powering:
+                        self._detect_mono = self._detect_mono if self.game is not None and self._detect_mono else time.monotonic()
+                        self._yield_child("gaming" if self.game is not None else "power")
+                    else:
+                        self._stop()
                 self._after_tick(now)
                 return
             if self.restart_swap and self.proc is not None:     # モデルの登録・消去の後（llama-swap に設定を読み直させる）
@@ -1049,7 +1362,7 @@ def start_op_process(cfg: dict, op: str, payload: dict, *, detached: bool = Fals
 
 
 # ---------------------------------------------------------------- 受付（1 本の selectors の輪）
-REASONS = {200: "OK", 202: "Accepted", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 409: "Conflict",
+REASONS = {200: "OK", 202: "Accepted", 204: "No Content", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 409: "Conflict",
            411: "Length Required", 413: "Payload Too Large", 429: "Too Many Requests", 431: "Request Header Fields Too Large",
            500: "Internal Server Error", 502: "Bad Gateway", 503: "Service Unavailable", 504: "Gateway Timeout"}
 
@@ -1065,7 +1378,7 @@ def busy_body(sup: Supervisor) -> dict:
 class Conn:
     __slots__ = ("sock", "peer", "state", "inbuf", "out", "method", "target", "path", "query", "headers", "need", "body", "file",
                  "deadline", "up", "up_out", "token", "started", "close_after", "switching", "op", "op_buf", "op_deadline", "op_name",
-                 "paused")
+                 "paused", "client", "cid")
 
     def __init__(self, sock, peer: str, tls: bool) -> None:
         self.sock, self.peer = sock, peer
@@ -1088,6 +1401,8 @@ class Conn:
         self.op_deadline = 0.0
         self.op_name = ""
         self.paused = False
+        self.client: dict | None = None
+        self.cid = ""
 
 
 class AgentServer:
@@ -1117,6 +1432,15 @@ class AgentServer:
         self.peer_rejects = 0                      # 拒んだ接続の数（/diag）
         self._reject_logged: dict[str, float] = {}  # IP → 最後に監査へ書いた monotonic（同じ IP は 1 分に 1 行）
         sup.inflight.wake = self.wake
+        self.pair = PairState()
+        self.clients: list[dict] = load_clients(cfg)
+        self._clients_dirty_at = time.monotonic()               # last_used_at を最後にディスクへ書いた時刻（5 分に 1 回まで）
+        self.cert_sha256 = ""                      # 自分の証明書の sha256（16 進 64 桁。TLS なしは空）
+        self.ctl_lsock: socket.socket | None = None
+        self.ctl_conns: dict = {}                  # fd → [sock, 受信済み, 期限]
+        self.ctl_error = ""
+        self.ctl_path = ctl_path(cfg)
+        self._open_ctl()
 
     # ---- 輪
     def wake(self) -> None:
@@ -1149,6 +1473,10 @@ class AgentServer:
                             self._up_event(c, mask)
                         elif kind == "op":
                             self._op_event(c)
+                        elif kind == "ctl_listen":
+                            self._ctl_accept()
+                        elif kind == "ctl":
+                            self._ctl_event(c)
                     except Exception as exc:  # noqa: BLE001 - 1 つの接続の失敗で輪を止めない
                         self.sup.last_error = f"受付の例外: {exc.__class__.__name__}"
                         if c is not None:
@@ -1161,6 +1489,14 @@ class AgentServer:
             for s in (*self.lsocks, self._r, self._w):
                 try:
                     s.close()
+                except OSError:
+                    pass
+            for ent in list(self.ctl_conns.values()):
+                self._ctl_close(ent[0])
+            if self.ctl_lsock is not None:
+                try:
+                    self.ctl_lsock.close()
+                    os.unlink(self.ctl_path)
                 except OSError:
                     pass
             self.sel.close()
@@ -1258,6 +1594,261 @@ class AgentServer:
                 self._reject_logged.clear()
         self._reject_logged[host] = now
         audit(self.cfg, "connect", "denied", host, reason="peer_not_allowed")
+
+    # ---- 手元の操作口（ctl.sock。決まった要求だけ: pair_open・status。任意の操作は受けない）
+    def _open_ctl(self) -> None:
+        path = self.ctl_path
+        try:
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                    probe.settimeout(0.5)
+                    probe.connect(path)
+                self.ctl_error = "ctl.sock は別の代理が使っています"      # 動いている相手の口は奪わない
+                return
+            except OSError:
+                pass
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            old = os.umask(0o177)
+            try:
+                s.bind(path)
+            finally:
+                os.umask(old)
+            os.chmod(path, 0o600)
+            s.listen(4)
+            s.setblocking(False)
+        except OSError as exc:
+            self.ctl_error = f"ctl.sock を作れません: {exc.__class__.__name__}"
+            return
+        self.ctl_lsock = s
+        self.sel.register(s, selectors.EVENT_READ, ("ctl_listen", s))
+
+    def _ctl_accept(self) -> None:
+        while True:
+            try:
+                sock, _ = self.ctl_lsock.accept()
+            except OSError:
+                return
+            sock.setblocking(False)
+            if len(self.ctl_conns) >= 8:
+                sock.close()
+                continue
+            self.ctl_conns[sock.fileno()] = [sock, b"", time.monotonic() + 3]
+            self.sel.register(sock, selectors.EVENT_READ, ("ctl", sock))
+
+    def _ctl_close(self, sock) -> None:
+        self.ctl_conns.pop(sock.fileno(), None)
+        try:
+            self.sel.unregister(sock)
+        except (KeyError, ValueError):
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    def _ctl_event(self, sock) -> None:
+        ent = self.ctl_conns.get(sock.fileno())
+        if ent is None:
+            return
+        try:
+            chunk = sock.recv(2048)
+        except (BlockingIOError, InterruptedError):
+            return
+        except OSError:
+            return self._ctl_close(sock)
+        if not chunk:
+            return self._ctl_close(sock)
+        ent[1] += chunk
+        if b"\n" not in ent[1] and len(ent[1]) < 1024:
+            return
+        reply = self.ctl_request(ent[1].split(b"\n", 1)[0] if len(ent[1]) < 1024 else b"")
+        try:
+            sock.setblocking(True)
+            sock.settimeout(1.0)
+            sock.sendall(json.dumps(reply, ensure_ascii=False).encode() + b"\n")
+        except OSError:
+            pass
+        self._ctl_close(sock)
+
+    def ctl_request(self, raw: bytes) -> dict:
+        """決まった要求だけ: {"op":"pair_open"}（窓を開く）・{"op":"status"}（状態を読む）。それ以外は断る。"""
+        try:
+            req = json.loads(raw)
+        except ValueError:
+            return {"ok": False, "error": "bad_request"}
+        op = req.get("op") if isinstance(req, dict) else None
+        if op == "pair_open":
+            role = req.get("role", "user")
+            if role not in ROLES:
+                return {"ok": False, "error": "bad_role"}
+            if len(self.clients) >= CLIENTS_MAX:
+                return {"ok": False, "error": "too_many_clients"}
+            code = self.pair.open(role)
+            audit(self.cfg, "pair_open", "ok", "ctl", role=role)
+            return {"ok": True, "code": code, "role": role, "expires_in": self.pair.remaining(), "fingerprint": short_fingerprint(self.cert_sha256),
+                    "tls": bool(self.cert_sha256)}
+        if op == "status":
+            return {"ok": True, "status": self.sup.status(), "fingerprint": short_fingerprint(self.cert_sha256),
+                    "pair": {"open": self.pair.accepting(), "expires_in": self.pair.remaining() if self.pair.accepting() else 0,
+                             "role": self.pair.role if self.pair.accepting() else None},
+                    "clients": [public_client(x) for x in self.clients], "allow_introductions": bool(self.cfg.get("allow_introductions", True)),
+                    "last_yield": self.sup.last_yield}
+        if op in ("revoke", "promote"):
+            cid = str(req.get("id") or "")
+            code, err = self.revoke_client(cid, "ctl") if op == "revoke" else self.promote_client(cid, "ctl", False)
+            return {"ok": code == 200, "error": err, "clients": [public_client(x) for x in self.clients]}
+        return {"ok": False, "error": "unknown_op"}
+
+    # ---- ペア（CONTRACT.md 1.1 節）
+    def _pair_info(self) -> dict:
+        n = self.cfg      # ペアの前でも LAN の誰からも読める。出すのはこれだけ（profile・機器の数・住所は出さない）
+        return {"schema": PAIR_SCHEMA, "name": n["node_id"], "kind": n["kind"], "version": VERSION,
+                "pairing_open": self.pair.accepting(), "cert_sha256": short_fingerprint(self.cert_sha256)}
+
+    def _pair(self, c: Conn) -> None:
+        import base64
+        import hashlib
+
+        p, m = c.path, c.method
+        notfound = {"error": {"message": "not found", "type": "not_found"}}
+        if p == "/pair/info" and m == "GET":
+            return self._respond(c, 200, self._pair_info())
+        if p == "/pair/confirm" and m == "POST":
+            pair = self.pair
+            if not pair.check_pending(c.headers.get("authorization")):
+                audit(self.cfg, "pair_confirm", "denied", c.peer, reason="no_pending")
+                return self._respond(c, 401, {"error": {"message": "保留の鍵が必要です", "type": "unauthorized"}}, {"WWW-Authenticate": "Bearer"})
+            new = dict(pair.pending)
+            try:
+                err = self.add_client(new, "pair")
+            except OSError:
+                audit(self.cfg, "pair_confirm", "error", c.peer, client_id=new["id"], reason="write")
+                return self._respond(c, 500, {"error": {"message": "設定を書けません", "type": "internal"}})
+            if err:
+                audit(self.cfg, "pair_confirm", "error", c.peer, client_id=new["id"], reason=err)
+                return self._respond(c, 409, {"error": {"message": "機器が多すぎます", "type": "refused", "code": err}})
+            pair.close()
+            audit(self.cfg, "pair_confirm", "ok", c.peer, client_id=new["id"], role=new["role"])
+            emit(self.cfg, "paired", peer=c.peer, client_id=new["id"], role=new["role"])
+            return self._respond_empty(c, 204)
+        if p == "/pair" and m == "POST":
+            pair = self.pair
+            if not pair.accepting():
+                return self._respond(c, 404, notfound)
+            ip = c.peer[7:] if c.peer.startswith("::ffff:") else c.peer
+            if pair.ip_limited(ip):
+                return self._respond(c, 429, {"error": {"message": "誤りが多すぎます", "type": "rate_limited", "code": "too_many"}}, {"Retry-After": "600"})
+            body = self._json_body(c)
+            code = body.get("code")
+            if not isinstance(code, str) or not pair.check_code(code):
+                n = pair.note_fail(ip)
+                audit(self.cfg, "pair_fail", "denied", c.peer, attempts=n, closed=not pair.accepting())
+                return self._respond(c, 403, {"error": {"message": "番号が違います", "type": "refused", "code": "bad_code"}})
+            key = "cdn-" + base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip("=")
+            name = re.sub(r"[^\w .:@-]", "", str(body.get("client_name") or ""))[:64] or "名無しの機器"
+            pair.pending = new_client(name, hashlib.sha256(key.encode()).hexdigest(), pair.role)
+            pair.code = None                                 # 番号は使用済み（保留の鍵は窓の期限まで有効）
+            audit(self.cfg, "pair_ok", "ok", c.peer, client_id=pair.pending["id"], role=pair.role, client_name=name)
+            n = self.cfg
+            return self._respond(c, 200, {"api_key": key, "cert_sha256": self.cert_sha256, "node_id": n["node_id"], "name": n["node_id"],
+                                          "kind": n["kind"], "profile": n["profile"], "version": VERSION,
+                                          "client_id": pair.pending["id"], "role": pair.role},
+                                 {"Cache-Control": "no-store"})
+        self._respond(c, 404, notfound)
+
+    # ---- 機器の鍵の一覧の操作（手元の ctl・primary からの遠隔の /control/clients が共通で使う）
+    def add_client(self, new: dict, via: str) -> str:
+        """保留の機器を本採用にする。ほかの機器の鍵は無効にしない。role=primary なら今の primary を controller に下げ、設定の api_key_sha256 も入れ替える。
+        失敗の符号（空なら成功）。ディスクを書けなければ OSError（メモリは変えない）。"""
+        if len(self.clients) >= CLIENTS_MAX:
+            return "too_many_clients"
+        lst = [dict(x) for x in self.clients]
+        demoted = ""
+        if new["role"] == "primary":
+            for x in lst:
+                if x["role"] == "primary":
+                    x["role"], demoted = "controller", x["id"]
+            write_config_key(self.cfg, new["key_sha256"])
+        lst.append(new)
+        save_clients(self.cfg, lst)
+        self.clients = lst
+        if new["role"] == "primary":
+            self.cfg["api_key_sha256"] = new["key_sha256"]
+            audit(self.cfg, "primary_changed", "ok", via, client_id=new["id"], demoted=demoted)
+            emit(self.cfg, "primary_changed", client_id=new["id"], demoted=demoted)
+        return ""
+
+    def revoke_client(self, cid: str, actor: str) -> tuple[int, str]:
+        """機器を切る。primary は消せない（先に別の機器を primary にする）。(HTTP の状態, 符号)。"""
+        target = next((x for x in self.clients if x["id"] == cid), None)
+        if target is None:
+            return 404, "not_found"
+        if target["role"] == "primary":
+            return 409, "primary_protected"
+        lst = [x for x in self.clients if x["id"] != cid]
+        try:
+            save_clients(self.cfg, lst)
+        except OSError:
+            return 500, "write"
+        self.clients = lst
+        audit(self.cfg, "client_revoke", "ok", actor, client_id=cid, name=target["name"])
+        emit(self.cfg, "client_revoked", client_id=cid, name=target["name"], by=actor)
+        return 200, ""
+
+    def promote_client(self, cid: str, actor: str, only_controller: bool) -> tuple[int, str]:
+        """機器を primary にし、今の primary を controller に下げる。遠隔（only_controller）は controller だけが対象。"""
+        target = next((x for x in self.clients if x["id"] == cid), None)
+        if target is None:
+            return 404, "not_found"
+        if target["role"] == "primary":
+            return 409, "already_primary"
+        if only_controller and target["role"] != "controller":
+            return 409, "not_controller"
+        lst = [dict(x) for x in self.clients]
+        demoted = ""
+        for x in lst:
+            if x["role"] == "primary":
+                x["role"], demoted = "controller", x["id"]
+            if x["id"] == cid:
+                x["role"] = "primary"
+        try:
+            write_config_key(self.cfg, target["key_sha256"])
+            save_clients(self.cfg, lst)
+        except OSError:
+            return 500, "write"
+        self.clients = lst
+        self.cfg["api_key_sha256"] = target["key_sha256"]
+        audit(self.cfg, "primary_changed", "ok", actor, client_id=cid, demoted=demoted)
+        emit(self.cfg, "primary_changed", client_id=cid, demoted=demoted, by=actor)
+        return 200, ""
+
+    def _clients_route(self, c: Conn) -> None:
+        """primary だけ。GET /control/clients・POST /control/clients/{id}/revoke|promote。"""
+        if c.client is None or c.client["role"] != "primary":
+            return self._refuse(c, "clients", "機器の管理は primary だけです", 403, "forbidden_role")
+        parts = c.path.strip("/").split("/")          # control clients [id action]
+        if len(parts) == 2 and c.method == "GET":
+            return self._respond(c, 200, {"clients": [public_client(x) for x in self.clients], "allow_introductions": bool(self.cfg.get("allow_introductions", True))})
+        if len(parts) == 4 and c.method == "POST" and parts[3] in ("revoke", "promote") and re.fullmatch(r"c-[0-9a-f]{8}", parts[2]):
+            if parts[2] == c.cid and parts[3] == "revoke":
+                return self._refuse(c, "client_revoke", "primary 自身は遠隔から消せません", 409, "primary_protected")
+            code, err = (self.revoke_client(parts[2], c.cid) if parts[3] == "revoke" else self.promote_client(parts[2], c.cid, True))
+            if code != 200:
+                return self._refuse(c, f"client_{parts[3]}", f"できません（{err}）", code, err)
+            return self._respond(c, 200, {"ok": True, "clients": [public_client(x) for x in self.clients]})
+        audit(self.cfg, c.path, "denied", c.peer, client_id=c.cid, reason="unknown_op")
+        self._respond(c, 404, {"error": {"message": "not found", "type": "not_found"}})
+
+    def _respond_empty(self, c: Conn, code: int) -> None:
+        head = [f"HTTP/1.1 {code} {REASONS.get(code, 'OK')}", "Content-Length: 0", "Connection: close", f"Server: controldeck-node/{VERSION}"]
+        c.out += ("\r\n".join(head) + "\r\n\r\n").encode()
+        c.state, c.close_after = "done", True
+        self._set(c.sock, ("client", c), False, True)
 
     # ---- 読み書き
     def _recv(self, sock) -> bytes | None:
@@ -1387,8 +1978,35 @@ class AgentServer:
                 c.state = "wait"
                 self._handle(c)
 
+    def _client_for(self, header: str | None) -> dict | None:
+        """Authorization の鍵に合う機器（全部を同じ手間で照らす）。設定の api_key_sha256 が替わっていれば（genkey・試験）primary の鍵を写し直す。"""
+        import hashlib
+        import hmac
+
+        if not header or not header.lower().startswith("bearer "):
+            return None
+        sha = self.cfg.get("api_key_sha256") or ""
+        prim = next((x for x in self.clients if x["role"] == "primary"), None)
+        if sha and (prim is None or prim["key_sha256"] != sha):
+            self.clients = load_clients(self.cfg)
+        given = hashlib.sha256(header[7:].strip().encode()).hexdigest()
+        hit = None
+        for x in self.clients:
+            if hmac.compare_digest(given, x["key_sha256"]) and hit is None:
+                hit = x
+        return hit
+
     def _authorized(self, c: Conn) -> bool:
-        if key_ok(self.cfg, c.headers.get("authorization")):
+        if c.path in ("/pair", "/pair/info", "/pair/confirm"):     # ペアの口は鍵なし（窓・番号・保留の鍵で守る）。allowed_peers は accept で先に効いている
+            return True
+        cl = self._client_for(c.headers.get("authorization"))
+        if cl is not None:
+            c.client, c.cid = cl, cl["id"]
+            cl["last_used_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            if not role_allows(cl["role"], c.method, c.path):
+                audit(self.cfg, c.path, "denied", c.peer, client_id=c.cid, reason="role", role=cl["role"])
+                self._respond(c, 403, {"error": {"message": f"この機器の役割（{cl['role']}）では使えない操作です", "type": "refused", "code": "forbidden_role"}})
+                return False
             return True
         if c.path.startswith("/control/") or c.path == "/diag":
             audit(self.cfg, c.path, "denied", c.peer, reason="key")
@@ -1398,6 +2016,8 @@ class AgentServer:
     def _body_cap(self, c: Conn) -> int:
         if c.path == "/control/update":
             return int(self.cfg["remote_ops"]["max_package_mb"]) * 1024 * 1024
+        if c.path.startswith("/pair"):
+            return PAIR_BODY_MAX
         return BODY_MAX["/v1"] if c.path.startswith("/v1") else BODY_MAX["/control"]
 
     def _respond(self, c: Conn, code: int, obj: dict, extra: dict | None = None) -> None:
@@ -1437,6 +2057,10 @@ class AgentServer:
     # ---- 道（決まった操作だけ）
     def _handle(self, c: Conn) -> None:
         sup, p, m = self.sup, c.path, c.method
+        if p == "/pair" or p.startswith("/pair/"):
+            return self._pair(c)
+        if p == "/control/clients" or p.startswith("/control/clients/"):
+            return self._clients_route(c)
         if p == "/status" and m == "GET":
             return self._respond(c, 200, sup.status())
         if p == "/health" and m == "GET":
@@ -1447,7 +2071,7 @@ class AgentServer:
             return self._respond(c, 200, {"status": "ok", "busy": False, "reason": None, "game": None})
         if p in ("/control/disable", "/control/enable") and m == "POST":
             sup.set_manual(p.endswith("disable"))
-            audit(self.cfg, p, "ok", c.peer)
+            audit(self.cfg, p, "ok", c.peer, client_id=c.cid)
             return self._respond(c, 200, {"manual_disabled": sup.manual_disabled()})
         if p == "/control/events" and m == "GET":
             after = 0
@@ -1462,11 +2086,12 @@ class AgentServer:
                                               "child_paused_until": sup.child_paused_until,
                                               "ops_running": self.ops_running, "threads": threading.active_count(),
                                               "uptime_s": round(time.monotonic() - sup.boot_mono, 1), "lkg_marked": sup.lkg_marked,
-                                              "stream_source": sup.stream_src,
+                                              "stream_source": sup.stream_src, "last_yield": sup.last_yield,
                                               "allowed_peers": list(self.cfg.get("allowed_peers") or []),
                                               "peer_rejects": self.peer_rejects,
                                               "listen_pending": dict(self.listen_pending),
-                                              "listen_hosts": listen_hosts(self.cfg)})
+                                              "listen_hosts": listen_hosts(self.cfg),
+                                              "ctl": {"path": self.ctl_path, "error": self.ctl_error, "pairing_open": self.pair.accepting()}})
         if p == "/control/power" and m == "POST":
             return self._power(c)
         if p == "/control/update" and m == "POST":
@@ -1487,11 +2112,11 @@ class AgentServer:
         if p.startswith("/v1/") or p == "/v1":
             return self._proxy(c)
         if p.startswith("/control/"):
-            audit(self.cfg, p, "denied", c.peer, reason="unknown_op")
+            audit(self.cfg, p, "denied", c.peer, client_id=c.cid, reason="unknown_op")
         self._respond(c, 404, {"error": {"message": "not found", "type": "not_found"}})
 
     def _refuse(self, c: Conn, op: str, msg: str, code: int = 403, err: str = "disabled") -> None:
-        audit(self.cfg, op, "denied", c.peer, reason=err)
+        audit(self.cfg, op, "denied", c.peer, client_id=c.cid, reason=err)
         self._respond(c, code, {"error": {"message": msg, "type": "refused", "code": err}})
 
     def _json_body(self, c: Conn) -> dict:
@@ -1527,7 +2152,7 @@ class AgentServer:
         sup.power_until = sup.clock() + 120
         sup.pending_power = action
         sup.inflight.abort_all("power")
-        audit(self.cfg, "power", "accepted", c.peer, action=action, force=force)
+        audit(self.cfg, "power", "accepted", c.peer, client_id=c.cid, action=action, force=force)
         emit(self.cfg, "power", action=action, force=force)
         self._respond(c, 202, {"accepted": True, "action": action})
 
@@ -1573,7 +2198,7 @@ class AgentServer:
                 self.sup.loaded = ()
             except OSError:
                 return self._respond(c, 503, {"error": {"message": "推論サーバが動いていません", "type": "node_busy", "code": "server_down"}})
-            audit(self.cfg, "models_unload", "ok", c.peer)
+            audit(self.cfg, "models_unload", "ok", c.peer, client_id=c.cid)
             return self._respond(c, 200, {"ok": True})
         if sub == "load" and c.method == "POST":
             model = str(body.get("model") or "")
@@ -1585,9 +2210,9 @@ class AgentServer:
             if not self.sup._preloading:
                 self.sup._preloading = True
                 threading.Thread(target=self.sup._preload, args=(model,), daemon=True).start()
-            audit(self.cfg, "models_load", "accepted", c.peer, model=model)
+            audit(self.cfg, "models_load", "accepted", c.peer, client_id=c.cid, model=model)
             return self._respond(c, 202, {"accepted": True, "model": model})
-        audit(self.cfg, c.path, "denied", c.peer, reason="unknown_op")
+        audit(self.cfg, c.path, "denied", c.peer, client_id=c.cid, reason="unknown_op")
         self._respond(c, 404, {"error": {"message": "not found", "type": "not_found"}})
 
     def _models_cd(self, c: Conn, sub: str, body: dict) -> None:
@@ -1607,12 +2232,12 @@ class AgentServer:
             if not sup._preloading:
                 sup._preloading = True
                 threading.Thread(target=sup.load_cd, args=(model,), daemon=True).start()
-            audit(self.cfg, "models_load", "accepted", c.peer, model=model)
+            audit(self.cfg, "models_load", "accepted", c.peer, client_id=c.cid, model=model)
             return self._respond(c, 202, {"accepted": True, "model": model})
         if sub in ("add", "remove", "unload") and c.method == "POST":
             return self._refuse(c, f"models_{sub}", "この機械は ControlDeck のゲートウェイへ中継する形（upstream.mode=controldeck）なので、"
                                 "モデルの登録・消去・解放は ControlDeck 側で行います", 409, "unsupported")
-        audit(self.cfg, c.path, "denied", c.peer, reason="unknown_op")
+        audit(self.cfg, c.path, "denied", c.peer, client_id=c.cid, reason="unknown_op")
         self._respond(c, 404, {"error": {"message": "not found", "type": "not_found"}})
 
     def _list_models_cd(self, c: Conn) -> None:
@@ -1819,6 +2444,16 @@ class AgentServer:
     def _housekeeping(self) -> None:
         now = time.monotonic()
         self._retry_listen()
+        self.pair.tick()
+        if now - self._clients_dirty_at > 300:        # last_used_at の書き出し（5 分に 1 回まで）
+            self._clients_dirty_at = now
+            try:
+                save_clients(self.cfg, self.clients)
+            except OSError:
+                pass
+        for ent in list(self.ctl_conns.values()):
+            if now > ent[2]:
+                self._ctl_close(ent[0])
         for c in list(self.conns):
             if c.sock is None:
                 continue
@@ -1914,6 +2549,7 @@ def build_server(cfg: dict, sup: Supervisor) -> AgentServer:
         if port == 0:
             port = s.getsockname()[1]
     ctx = None
+    sha = ""
     if cfg["tls"] == "self-signed":
         import ssl
 
@@ -1921,7 +2557,12 @@ def build_server(cfg: dict, sup: Supervisor) -> AgentServer:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(cert, key)
-    return AgentServer(cfg, sup, lsocks, ctx, pending)
+        import hashlib
+        with open(cert, encoding="ascii") as f:
+            sha = hashlib.sha256(ssl.PEM_cert_to_DER_cert(f.read())).hexdigest()
+    srv = AgentServer(cfg, sup, lsocks, ctx, pending)
+    srv.cert_sha256 = sha
+    return srv
 
 
 def cmd_genkey(config_path: str) -> None:
@@ -1939,6 +2580,71 @@ def cmd_genkey(config_path: str) -> None:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
     os.chmod(config_path, 0o600)
     print(key)  # 1 度だけ表示する。保存されるのは sha256 だけ
+
+
+def ctl_call(cfg: dict, req: dict, timeout: float = 3.0) -> dict | None:
+    """芯の ctl.sock へ決まった要求を 1 つ送る。芯が動いていない・口が無いときは None。"""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(ctl_path(cfg))
+            s.sendall(json.dumps(req).encode() + b"\n")
+            buf = b""
+            while not buf.endswith(b"\n"):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+        out = json.loads(buf)
+        return out if isinstance(out, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+ROLE_JA = {"primary": "主の司令塔（全部の操作）", "controller": "司令塔の候補（状態・推論・診断の読み）", "user": "利用者（推論と状態の確認だけ）"}
+
+
+def _core_down() -> int:
+    print("代理（芯）が動いていません。先に起動してください: systemctl --user start controldeck-node", file=sys.stderr)
+    return 1
+
+
+def cmd_pair(config_path: str, args: list[str]) -> int:
+    """芯に窓を開かせ、6 桁と短い指紋を表示する（ControlDeck の「機械を追加」で入れる）。--role primary|controller|user（既定 user）。"""
+    role = "user"
+    if "--role" in args:
+        i = args.index("--role")
+        role = args[i + 1] if i + 1 < len(args) else ""
+    if role not in ROLES:
+        print("--role は primary・controller・user のどれかです", file=sys.stderr)
+        return 2
+    r = ctl_call(load_config(config_path), {"op": "pair_open", "role": role})
+    if r is None:
+        return _core_down()
+    if not r.get("ok"):
+        print(f"窓を開けません: {r.get('error')}", file=sys.stderr)
+        return 1
+    print(f"ペアの番号: {r['code']}   （{int(r['expires_in']) // 60} 分間有効・1 回だけ・開き直すと前の番号は無効）")
+    print(f"つなぐ機器の役割: {role}（{ROLE_JA[role]}）" + ("  ※つなぎ終えると今の primary は controller に下がります" if role == "primary" else ""))
+    print(f"証明書の指紋（先頭 8 バイト）: {r['fingerprint'] or '（TLS なし）'}")
+    print("ControlDeck の 設定 → 別の機械 → 機械を追加 で、この番号を入れ、指紋が同じか見比べてください。")
+    return 0
+
+
+def cmd_clients(config_path: str, args: list[str]) -> int:
+    """clients（一覧）・revoke <id>（切る）・promote <id>（primary にする）。手元だけ（ctl.sock）。"""
+    cfg = load_config(config_path)
+    op = args[0]
+    req = {"op": "status"} if op == "clients" else {"op": op, "id": args[1] if len(args) > 1 else ""}
+    r = ctl_call(cfg, req)
+    if r is None:
+        return _core_down()
+    if op != "clients" and not r.get("ok"):
+        print(f"できません: {r.get('error')}", file=sys.stderr)
+        return 1
+    for c in r.get("clients", []):
+        print(f"{c['id']}  {c['role']:<10} {c['name']}  つないだ: {c['paired_at']}  最後に使った: {c['last_used_at'] or '-'}")
+    return 0
 
 
 def import_startup_records(cfg: dict) -> None:
@@ -1990,6 +2696,7 @@ def cmd_run(config_path: str) -> int:
         note_config_error(cfg, problems)
         return 2
     sup = Supervisor(cfg)
+    sup.realtime = True
     httpd = build_server(cfg, sup)
     sd = os.path.expanduser(cfg["state_dir"])
     trim_jsonl(os.path.join(sd, "events.jsonl"))
@@ -2052,13 +2759,17 @@ def main(argv: list[str] | None = None) -> int:
         config = args[i + 1] if i + 1 < len(args) else config
         del args[i:i + 2]
     command = args[0] if args else ""
-    if command not in ("run", "genkey", "fingerprint", "version"):
-        print("使い方: nodeagent.py run|genkey|fingerprint|version [--config <path>]", file=sys.stderr)
+    if command not in ("run", "genkey", "fingerprint", "version", "pair", "clients", "revoke", "promote"):
+        print("使い方: nodeagent.py run|genkey|fingerprint|pair [--role primary|controller|user]|clients|revoke <id>|promote <id>|version [--config <path>]", file=sys.stderr)
         return 2
     path = os.path.expanduser(config)
     if command == "version":
         print(VERSION)
         return 0
+    if command == "pair":
+        return cmd_pair(path, args[1:])
+    if command in ("clients", "revoke", "promote"):
+        return cmd_clients(path, args)
     if command == "genkey":
         cmd_genkey(path)
         return 0

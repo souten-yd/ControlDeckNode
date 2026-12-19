@@ -99,7 +99,7 @@ class PkgBase(unittest.TestCase):
 
 class PackageBuildTests(PkgBase):
     def test_package_has_only_what_runs_and_is_reproducible(self):
-        """目的: パッケージの中身は INCLUDE（nodeagent.py・gamedetect.py・agentops.py・guard.sh・install.sh・README.md・CONTRACT.md）と VERSION だけ。試験・packaging は入らず、同じ入力から同じバイト列。
+        """目的: パッケージの中身は INCLUDE（nodeagent.py・gamedetect.py・agentops.py・webui.py・guard.sh・install.sh・README.md・CONTRACT.md）と VERSION だけ。試験・packaging は入らず、同じ入力から同じバイト列。
         根拠: 利用者 2026-12-03（配る物は実行に要るものだけ）・2026-12-19（必要時起動の部品・guard.sh を含める）。"""
         a = pkg.package(SRC, self.tmp / "a")
         b = pkg.package(SRC, self.tmp / "b")
@@ -109,7 +109,7 @@ class PackageBuildTests(PkgBase):
             names = sorted(m.name for m in tf.getmembers() if m.isfile())
         top = f"controldeck-node-agent-{a['version']}"
         self.assertEqual(names, sorted(f"{top}/{n}" for n in EXPECTED_FILES))
-        self.assertEqual(sorted(pkg.INCLUDE), sorted(["nodeagent.py", "gamedetect.py", "agentops.py", "guard.sh", "install.sh", "README.md", "CONTRACT.md"]))
+        self.assertEqual(sorted(pkg.INCLUDE), sorted(["nodeagent.py", "gamedetect.py", "agentops.py", "webui.py", "guard.sh", "install.sh", "README.md", "CONTRACT.md"]))
         self.assertFalse(any("test" in n.split("/")[-1] or "packaging" in n or "__pycache__" in n for n in names))
         self.assertEqual(a["tar"].read_bytes(), b["tar"].read_bytes())
 
@@ -270,13 +270,13 @@ class InstallPkgTests(PkgBase):
         self.assertEqual(sorted(p.name for p in (app / "releases").iterdir()), [v2, v3])
 
     def test_not_running_and_nothing_to_serve_does_not_start(self):
-        """目的: llama-swap・llama-server・モデルが無ければ起動しない（restart を呼ばない）。
+        """目的: llama-swap・llama-server・モデルが無ければ起動しない（芯の restart を呼ばない。手元の画面の unit は別）。
         根拠: 利用者 2026-12-03（部品が揃うまで起動しない）。"""
         self.preset_config(tls="off")
         v = self.v[0]
         out = self.sh([self.dist[v] / "install.sh", "install-pkg", self.tarpath(self.dist[v])]).stdout
         self.assertIn("まだ無いので起動していません", out)
-        self.assertNotIn("restart", (self.home / "calls.log").read_text())
+        self.assertNotIn("restart controldeck-node.service", (self.home / "calls.log").read_text())    # 手元の画面の try-restart（controldeck-node-ui）は別
 
     def test_rollback_swaps_and_restarts_and_uninstall_keeps_config(self):
         """目的: rollback で前の版へ戻れて（動いていれば起こし直す）もう一度で元へ。uninstall は代理と unit だけ消し設定を残す。前の版が無ければ rollback は断る。--purge で全部消す。

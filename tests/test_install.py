@@ -71,7 +71,7 @@ class InstallApplyTests(ApplyBase):
         self.assertEqual((self.app / "current/VERSION").read_text().strip(), "0.1.0")
         self.assertTrue(os.access(self.app / "guard.sh", os.X_OK))
         units = {p.name for p in (self.home / ".config/systemd/user").iterdir()}
-        self.assertEqual(units, {"controldeck-node.service", "controldeck-node-recover.service"})
+        self.assertEqual(units, {"controldeck-node.service", "controldeck-node-recover.service", "controldeck-node-ui.service", "controldeck-node-ui.socket"})
         self.assertFalse(any("steamshine" in str(p) for p in self.home.rglob("*") if "controldeck" not in str(p) and p.is_file()))
 
     def test_apply_succeeds_when_new_version_starts(self):

@@ -65,7 +65,7 @@ def make_cfg(tmp: Path, **over) -> dict:
             (bins / n).write_text("#!/bin/sh\n")
             (bins / n).chmod(0o755)
     base = {"swap": {"binary": str(bins / "llama-swap")}, "llama": {"binary": str(bins / "llama-server")},
-            "listen_host": "127.0.0.1", "listen_port": 0, "tls": "off", "state_dir": str(tmp / "state"), "models_dir": str(models),
+            "listen_host": "127.0.0.1", "listen_port": 0, "tls": "off", "state_dir": str(tmp / "state"), "ctl_sock": str(tmp / "ctl.sock"), "models_dir": str(models),
             "api_key_sha256": hashlib.sha256(KEY.encode()).hexdigest(), "resume_delay": 120, "enter_polls": 2, "poll_interval": 0.1,
             "steamshine": {"conf": str(tmp / "no-such-sunshine.conf")}}
     return nodeagent.deep_merge(copy.deepcopy(nodeagent.DEFAULTS), nodeagent.deep_merge(base, over))
@@ -126,7 +126,7 @@ def make_root(dest: Path, version: str) -> Path:
     """node-agent の写し（配る物だけ）を dest に作り、__version__ を version にする。CONTRACT.md が無ければ仮の物を置く
     （package.py の INCLUDE が要求する。無いと package.py が落ちる）。"""
     dest.mkdir(parents=True, exist_ok=True)
-    for f in ("nodeagent.py", "gamedetect.py", "agentops.py", "guard.sh", "install.sh", "README.md", "CONTRACT.md"):
+    for f in ("nodeagent.py", "gamedetect.py", "agentops.py", "webui.py", "guard.sh", "install.sh", "README.md", "CONTRACT.md"):
         src = AGENT_DIR / f
         if src.exists():
             shutil.copy2(src, dest / f)

@@ -20,6 +20,7 @@
       {"ts": 1700000000000000004, "at": "2026-12-19T11:00:05", "kind": "agent_start", "version": "0.2.0", "abnormal": true}
     ], "version": "0.2.0"},
   "alert_kinds": ["child_giveup", "loop_rollback", "loop_no_lkg", "start_limit", "update_rolled_back", "update_failed", "power_failed", "memory_low"],
+  "event_kinds_added_0_4_0": ["paired", "primary_changed", "client_revoked", "child_yielded"],
   "diag_keys": ["schema", "version", "current", "previous", "lkg", "bad_versions", "restarts", "child", "gpu", "disk", "memory", "parts",
                 "gaming", "busy", "reason", "game", "errors", "clock", "cert", "warnings", "ops"],
   "diag_schema": "controldeck-node-diag/1",
@@ -28,7 +29,22 @@
   "refusal_codes": ["gaming", "streaming", "inference_running", "in_progress", "disabled", "bad_action", "bad_signature", "manifest_mismatch",
                     "bad_version", "dev_not_allowed", "not_dev_version", "bad_package", "bad_path", "steamshine_updating", "ops_busy", "unsupported"],
   "update_headers": ["X-Manifest", "X-Signature", "X-Dev", "X-Allow-Bad"],
-  "paths": {"GET": ["/health", "/status", "/v1/models", "/diag", "/control/events", "/control/logs", "/control/models"],
+  "pair_info": {"schema": "controldeck-node-pair/1", "name": "steamos-pc", "kind": "steamos-vulkan", "version": "0.4.0", "pairing_open": true,
+                "cert_sha256": "AB:CD:EF:01:23:45:67:89"},
+  "pair_ok": {"api_key": "cdn-example-key-shown-once", "cert_sha256": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+              "node_id": "steamos-pc", "name": "steamos-pc", "kind": "steamos-vulkan", "profile": "steamos", "version": "0.4.0",
+              "client_id": "c-1a2b3c4d", "role": "user"},
+  "pair_codes": {"closed": 404, "bad_code": 403, "ip_limited": 429, "confirm": 204, "confirm_without_pending": 401},
+  "pair_limits": {"code_digits": 6, "window_s": 600, "window_fails": 5, "ip_fails": 8, "all_fails": 20, "ip_window_s": 600},
+  "roles": ["primary", "controller", "user"],
+  "role_default": "user",
+  "role_forbidden": {"error": {"message": "この機器の役割（user）では使えない操作です", "type": "refused", "code": "forbidden_role"}},
+  "clients": {"clients": [{"id": "c-1a2b3c4d", "name": "Mac mini", "role": "primary", "paired_at": "2026-12-19T20:00:00", "last_used_at": null,
+                           "introduced_by": null, "introduced_at": null}], "allow_introductions": true},
+  "client_ops": ["GET /control/clients", "POST /control/clients/{id}/revoke", "POST /control/clients/{id}/promote"],
+  "last_yield": {"at": "2026-12-19T21:00:00", "reason": "gaming", "total_s": 0.12, "killed": false, "unload_s": 0.01, "term_s": 0.01},
+  "paths": {"GET": ["/health", "/status", "/v1/models", "/diag", "/control/events", "/control/logs", "/control/models", "/pair/info", "/control/clients"],
             "POST": ["/v1/*", "/control/disable", "/control/enable", "/control/power", "/control/update", "/control/rollback",
-                     "/control/models/add", "/control/models/remove", "/control/models/load", "/control/models/unload"]}
+                     "/control/models/add", "/control/models/remove", "/control/models/load", "/control/models/unload",
+                     "/pair", "/pair/confirm", "/control/clients/{id}/revoke", "/control/clients/{id}/promote"]}
 }

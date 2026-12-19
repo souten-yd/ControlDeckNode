@@ -24,9 +24,45 @@
 - 通信は **TLS（自己署名。ControlDeck は証明書の sha256 を固定＝ピン留め）** か、WireGuard・Tailscale の中の http（代理の設定 `trusted_tunnel: true`）か loopback だけ。
 - **接続元の制限**: 設定 `allowed_peers`（CIDR の並び。例 `["192.168.68.200/32","100.64.0.0/10"]`）。既定は空で、空なら絞らない（後方互換）。loopback は常に許す。IPv4 の写像（`::ffff:a.b.c.d`）は IPv4 として照らす。許していない接続元は accept の直後（TLS の握手の前）に閉じ、監査（`audit.jsonl`）に `op=connect`・`result=denied`・`reason=peer_not_allowed` を同じ IP で 1 分に 1 行まで残す。`/diag` に `allowed_peers`・`peer_rejects`（拒んだ数）。
 - **待ち受けの住所**: 設定 `listen_host` は文字列 1 つか、その並び。まだ機械に無い住所（ログイン直後の Tailscale など）も `IP_FREEBIND` で待ち受け、bind できない住所は落ちずに 10 秒ごとに再試行し、`/diag` の `warnings` に出す。TLS なしは全部が loopback か `trusted_tunnel` のときだけ。ControlDeck はピン留めのとき証明書の sha256 だけを照らす（ホスト名は見ない）ので、住所を変えても証明書は作り直さない。
-- 鍵は `Authorization: Bearer <鍵>`。代理は sha256 だけ保存し（`api_key_sha256`）、鍵の値をログ・応答に出さない。鍵が無い・違うは **401**。`/health`・`/status` も同じ（鍵なしで読める口は無い）。ControlDeck の probe（`nodes.py` の `probe` → `auth_headers`）も `/models`・`/health`・`/status` の全部に `Authorization` を付けて呼ぶ（2026-12-19 確認）。
+- 鍵は `Authorization: Bearer <鍵>`。代理は sha256 だけ保存し（機器ごとの一覧は 1.2 節・primary の写しが `api_key_sha256`）、鍵の値をログ・応答に出さない。鍵が無い・違うは **401**。`/health`・`/status` も同じ（鍵なしで読める口は無い）。ControlDeck の probe（`nodes.py` の `probe` → `auth_headers`）も `/models`・`/health`・`/status` の全部に `Authorization` を付けて呼ぶ（2026-12-19 確認）。
 - **ペア済み** = ControlDeck の登録に鍵があり、https なら証明書の sha256 を固定している（http は Tailscale・WireGuard・loopback）。遠隔の操作（4 節）はペア済みのノードだけ（ControlDeck の `node_ops.paired`）。RunPod などの外部の GPU は対象外。
 - 鍵の回し替え: 代理で `nodeagent.py genkey` → 新しい鍵を ControlDeck の登録へ（宛先・鍵を変えると手元の昇格は取り消され、もう一度の明示が要る）。証明書の回し替え: 代理の `node.crt`・`node.key` を消して起こし直す → 新しい sha256 を登録へ。期限は `/diag` の `cert.not_after`。
+
+### 1.1 6 桁のペア（`controldeck-node-pair/1`。0.4.0〜）
+お手本は Noesis の「ControlDeck とつなぐ」。利用者の要望は「6 桁の数字を入れるだけ」の簡単さ。
+- **窓**: ペアの窓・番号・保留の鍵（sha256）・誤りの数は**芯のメモリだけ**に持つ（ファイル・ログへ出さない）。開けるのは**手元の操作だけ**: 代理の Web 画面（`127.0.0.1:8794`）の「つなぐ」か CLI `nodeagent.py pair [--role primary|controller|user]`（どちらも芯の `ctl.sock` 経由）。
+  HTTP から窓は開けない。開くと 6 桁（一様な乱数）と、証明書の sha256 の短い形（先頭 8 バイト・コロン区切り・大文字）を表示する。**10 分**で閉じる。開き直すと前の番号・保留の鍵は無効。
+- 口（芯の 8791・TLS。`allowed_peers` は accept の直後に先に効く）。**鍵なし**:
+  - `GET /pair/info`: `{"schema":"controldeck-node-pair/1","name","kind","version","pairing_open":bool,"cert_sha256":"<短い形>"}`。**これだけ**（ペアの前でも LAN の誰からも見える。profile・機器の数・住所は出さない）。
+  - `POST /pair`（窓が開いているときだけ。**閉じていれば 404**）: 本文 `{"code":"123456","client_name":"..."}`。比較は `hmac.compare_digest`。
+    - 誤り: **403** `{"error":{"code":"bad_code",...}}`。同じ窓で **5 回**の誤りで窓を閉じる。同じ IP は 10 分に **8 回**の誤りで **429**。全体（IP を問わず）は 10 分に **20 回**の誤りでその窓を閉じる。
+    - 正しい: 新しい鍵を作り、sha256 を「保留」で持つ（**ほかの機器の鍵は有効のまま**）。**200** `{"api_key","cert_sha256"(全長 64 桁の 16 進。TLS なしは空),"node_id","name","kind","profile","version","client_id","role"}`。鍵の値はこの応答で 1 度だけ。番号はこの時点で使用済み。
+  - `POST /pair/confirm`（`Authorization: Bearer <新しい鍵>`）: 保留の機器を本採用にする（鍵の一覧へ加わり、ディスクへ書く）→ **204**。窓を閉じる。保留は窓の期限（10 分）で消える。保留の鍵では confirm 以外の口は使えない。保留が無い・鍵が違うは 401。
+- **監査**（`audit.jsonl`）: `pair_open`（`role`）・`pair_fail`（`attempts`・`closed`）・`pair_ok`（`client_id`・`role`・`client_name`）・`pair_confirm`・`primary_changed`・`client_revoke`。**鍵・番号の値は出さない**。出来事 `paired`（`client_id`・`role`）。
+- **手元の操作口**: 芯は `$XDG_RUNTIME_DIR/controldeck-node/ctl.sock`（無ければ `<state_dir>/run/ctl.sock`。設定 `ctl_sock` で変えられる。0600・フォルダ 0700・unix socket。動いている別の代理の口は奪わない）で、**決まった要求だけ**を受ける（1 行の JSON・1 KB まで）:
+  `pair_open`（`role`）・`status`・`revoke`（`id`）・`promote`（`id`）。それ以外（シェル・電源・更新など）は `unknown_op` で断る。状態の読みに番号は載せない。
+- 診断: `/diag` の `ctl`（`path`・`error`・`pairing_open`）。
+- 手元の Web 画面（`webui.py`。芯とは別のプロセス。socket 起動・5 分使われなければ終了・`MemoryMax=64M`）は ctl.sock だけで芯と話す。Host・Origin・CSRF・同じ機械の別の利用者の検査を持ち、推論 PC 用の鍵を扱わない。
+
+### 1.2 機器ごとの鍵と役割（0.4.0〜）
+- 代理は機器ごとの鍵の一覧 `<state_dir>/clients.json`（0600）を持つ: `{id, name, key_sha256, role, paired_at, last_used_at, introduced_by, introduced_at}`（`id` は `c-<8 桁の 16 進>`。`introduced_by`・`introduced_at` は将来の「紹介」用で今は null。
+  設定 `allow_introductions`（既定 true）は「機器が別の機器を紹介してよいか」。**紹介の口は次の版**で、いまは手元の画面に表示するだけ）。`last_used_at` は 5 分に 1 回までディスクへ書く。最大 16 台。
+- **移行**: 一覧が無いとき、今の `api_key_sha256` を 1 件（`role=primary`・名前「既存の司令塔」）として引き継ぐ（登録済みの機器を切らない）。設定の `api_key_sha256` は **primary の鍵の写し**（`genkey` で回し替えると primary の鍵が替わる）。
+- **役割**: `primary`（主の司令塔・**1 台だけ**・全部の操作）・`controller`（司令塔の候補。状態・推論・診断・出来事の読み。主の切り替えを受けられる）・`user`（推論と状態の確認だけ）。窓を開くとき（手元）に選び、**既定は user**。
+  `primary` でつなぐと、**confirm の時点**で今の primary が controller に下がる（監査 `primary_changed`・出来事 `primary_changed`）。
+- **遠隔の操作の分け方**（役割が足りなければ **403** `{"error":{"code":"forbidden_role"}}`・監査に `client_id`・`role`）:
+
+| 口 | primary | controller | user |
+|---|---|---|---|
+| `/v1/*`（推論） | 可 | 可 | 可 |
+| `GET /health`・`/status` | 可 | 可 | 可 |
+| `GET /diag`・`/control/events` | 可 | 可 | 不可 |
+| `/control/power`・`update`・`rollback`・`logs`・`models/*`・`disable`・`enable`・`clients*` | 可 | 不可 | 不可 |
+
+- **取り消しと主の切り替え**: 手元の画面・CLI（`nodeagent.py clients|revoke <id>|promote <id>`）と、**primary からの遠隔**: `GET /control/clients`（`{"clients":[{id,name,role,paired_at,last_used_at,introduced_by,introduced_at}],"allow_introductions"}`。鍵の sha256 は出さない）・
+  `POST /control/clients/{id}/revoke`（その機器の鍵が 401 になる。**primary 自身は消せない**＝409 `primary_protected`）・`POST /control/clients/{id}/promote`（遠隔は controller だけが対象＝それ以外は 409 `not_controller`。今の primary は controller に下がる）。手元の promote は user も対象。
+- **監査**: 認証済みの操作の監査には、接続元の IP（`peer`）に加えて `client_id` を残す。
+- ControlDeck 側: 自分の鍵の `role`（`/pair` の応答）を記録して出す。primary でなければ、設定・モデル・電源・更新の操作を画面で無効にし、理由を出す。
 
 ## 2. 状態の口（芯が答える。常に動く）
 | 道 | 応答 |
@@ -64,6 +100,14 @@ ControlDeck は busy のノードへ振らず、開始前の 503（`X-Node-Busy`
 - 読めないとき（404・つながらない・`status` が true でない・知らない `schema_version`・時間切れ）は、鍵なしの `GET http://127.0.0.1:47989/serverinfo` の BUSY の判定に戻る。状態の口が読めるときは serverinfo を使わない。SteamShine が動いていなければ配信中にせず、/proc のゲーム検出だけ。
 - SteamShine の子孫の headless gamescope の有無は配信中の証拠にしない（接続が無くても待機している）。
 
+### 2.1 ゲーム・配信への明け渡し（0.4.0〜。目標: ゲーム開始から 2 秒以内に VRAM が空く）
+- `reaper SteamLaunch AppId=…`（確かな印）は **1 回見えたらすぐ**外す（`enter_polls` を待たない）。名前の一致・fdinfo など弱い印は今のまま `enter_polls` 回続くまで。SteamShine の状態の口の starting・active も即時。
+- 推論の子（llama-swap・llama-server）が動いている間**だけ**、/proc を `yield.scan_s`（既定 0.5 秒）ごとに見る（子がいなければ `poll_interval` のまま＝CPU を増やさない）。
+- 手順: 依頼の中断 → unload（`yield.unload_timeout_s`＝0.5 秒で打ち切り）→ SIGTERM（プロセスグループと子孫）→ `yield.term_wait_s`（1 秒）で SIGKILL（子孫まで）。推論の子に保存すべき状態は無い（プロセスが終われば VRAM は戻る）。
+  実運転では**別のスレッド**で行い、tick と見張り（watchdog・systemd notify）を止めない。
+- 記録: 出来事 `child_yielded`（`reason`・`total_s`〔検出→子の終了〕・`killed`・`unload_s`・`term_s`・`kill_s`）と journal（stderr の `yield: …`）。`/diag` の `last_yield`（同じ内容＋`at`）。
+- 電源の**自動の操作**（自動で眠らせる・切る）は無い（電源は `/control/power` の依頼でだけ動く）。将来足すときは既定を無効にし、条件に SteamShine の状態の口の `power.safe` と、人がデスクトップ・端末を使っていないこと（logind の `IdleHint` など）を入れる。配信中は force でも断る今の形を保つ。
+
 ## 3. 出来事（`/control/events`）
 1 件 = `{"ts": <ナノ秒・一意で増える>, "at": "YYYY-MM-DDTHH:MM:SS", "kind": <種類>, "version": <代理の版>, ...詳細}`。
 代理のディスク（`~/.local/share/controldeck-node/events.jsonl`。起動のたびに末尾 300 件へ詰める）に残り、ControlDeck が健康確認のたび（30 秒）に `after=<前回の最大の ts>` で拾う
@@ -78,6 +122,8 @@ ControlDeck は busy のノードへ振らず、開始前の 503（`X-Node-Busy`
 | `loop_rollback`（`from`・`to`・`crashes`・`reason`）・`loop_no_lkg`・`start_limit`（`version`・`reason`・`trial`・`detail`） | 再起動のループ・起動の上限・設定の誤りで、試用中の版を最後に正常だった版へ戻した（`reason` は `loop`・`start_limit`・`config_error`）・戻す版が無い・止めたままにした（`start_limit`。`reason` は `start_limit` か `config_error`、`trial` は false、`detail` は設定の誤りの理由）（guard.sh が書く） | 掲示板・通知 |
 | `update_ok`・`update_rolled_back`・`update_failed`（`version`・`from`・`reason`） | 更新の結果（install.sh apply が書き、次の起動で代理が拾う） | 掲示板。戻し・失敗は通知 |
 | `bad_version_cleared`（`version`） | 手で入れ直した版を bad-versions から外した（install.sh が書く） | 掲示板 |
+| `paired`（`client_id`・`role`）・`primary_changed`（`client_id`・`demoted`）・`client_revoked`（`client_id`・`name`・`by`） | 6 桁のペアで機器が加わった・主の司令塔が替わった・機器を切った（1.1・1.2 節） | 掲示板 |
+| `child_yielded`（`reason`・`total_s`・`killed`） | ゲーム・配信・電源のために推論の子を明け渡した（検出→子の終了の秒。2.1 節） | 掲示板 |
 | `lkg`（`lkg`） | 最後に正常だった版の印を付けた | 掲示板 |
 | `power`（`action`・`force`）・`power_failed`（`action`・`detail`） | 電源の操作を受けた・断られた（polkit・Steam の抑止など） | 掲示板。failed は通知 |
 | `model_added`・`model_removed`（`model`） | モデルの登録・消去 | 掲示板 |
@@ -116,7 +162,7 @@ ControlDeck は busy のノードへ振らず、開始前の 503（`X-Node-Busy`
 `gaming`・`busy`・`reason`・`game`・`errors`（`last_error`・`recent`〔最近の異常の出来事〕・`update`〔最後の更新の記録〕・`recovery`〔guard.sh の最後の記録 recovery.json。`event`・`reason`・`trial`・`detail`〕）・
 `stream_source`（配信の判定の出どころ: `judged_by` は `activity`〔SteamShine の状態の口〕・`serverinfo`・`proc`〔/proc のゲーム検出〕・`none`〔SteamShine が動いていない・見ていない〕、`steamshine_running`、
 `activity` と `serverinfo` それぞれの `last_try_at`・`last_ok_at`〔最後に読めた時刻〕・`last_error`〔読めなかった理由の符号: `http_<コード>`・`bad_json`・`bad_schema`・`bad_http`・`timeout`・`unreachable`・`error`〕）・
-`clock`（`time`・`ntp_synced`。ControlDeck は自分の時刻と比べられる）・`cert`（`not_after`）・`uptime_s`・`threads`・`ops_running`・`warnings`（`--mlock`・`--no-mmap`・`ttl=0`・SteamShine の口との重なり・モデルが無い・llama-swap／llama-server が無い）・`ops`。`upstream`（`mode`・`healthy`・`profile`）も入る。`upstream.mode=controldeck` のときの警告は、ゲートウェイが読めないことと SteamShine の口の重なりだけ（モデル・llama-swap が無い警告は出さない）。
+`last_yield`（最後の明け渡し。2.1 節）・`ctl`（手元の操作口。1.1 節）・`clock`（`time`・`ntp_synced`。ControlDeck は自分の時刻と比べられる）・`cert`（`not_after`）・`uptime_s`・`threads`・`ops_running`・`warnings`（`--mlock`・`--no-mmap`・`ttl=0`・SteamShine の口との重なり・モデルが無い・llama-swap／llama-server が無い）・`ops`。`upstream`（`mode`・`healthy`・`profile`）も入る。`upstream.mode=controldeck` のときの警告は、ゲートウェイが読めないことと SteamShine の口の重なりだけ（モデル・llama-swap が無い警告は出さない）。
 
 ## 6. 自己回復（代理の中で閉じる。ControlDeck は出来事で知るだけ）
 - systemd --user の unit（`controldeck-node.service`）: `Type=notify`・`WatchdogSec=60`（芯の輪と見張りの両方が回っているときだけ `WATCHDOG=1`）・`Restart=on-failure`・`RestartMode=direct`（自動の再起動の途中では OnFailure を動かさず、StartLimit に達したときだけ動く。systemd 254 以降。古い systemd は知らない項目の警告を出して無視する）・

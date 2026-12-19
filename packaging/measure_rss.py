@@ -74,7 +74,7 @@ def start_agent(tmp: str, tls: str = "self-signed"):
     with open(os.path.join(models, "a.gguf"), "w") as f:
         f.write("x")
     port = free_port()
-    cfg = {"listen_host": "127.0.0.1", "listen_port": port, "tls": tls, "state_dir": state, "models_dir": models,
+    cfg = {"listen_host": "127.0.0.1", "listen_port": port, "tls": tls, "state_dir": state, "ctl_sock": os.path.join(tmp, "ctl.sock"), "models_dir": models,
            "api_key_sha256": hashlib.sha256(KEY.encode()).hexdigest(),
            "swap": {"binary": os.path.join(tmp, "no-such-llama-swap"), "port": free_port()},
            "child": {"scope": False}, "steamshine": {"conf": os.path.join(tmp, "no-such-sunshine.conf")}}
