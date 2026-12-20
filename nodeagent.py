@@ -34,7 +34,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gamedetect  # noqa: E402
 
-__version__ = "0.7.1"  # 版の置き場はここ 1 か所（packaging/package.py と Release のタグ v<版> がこれを読む）
+__version__ = "0.7.2"  # 版の置き場はここ 1 か所（packaging/package.py と Release のタグ v<版> がこれを読む）
 def _installed_version() -> str:
     """版のフォルダの VERSION（パッケージが書く。開発用の版 <版>-dev.<時刻> もここ）。無ければ __version__。"""
     try:
@@ -121,6 +121,8 @@ DEFAULTS: dict = {
              "preload": "",                      # 起動（復帰）後に先に読み込むモデル。済むまで busy=loading
              "switch_cost_seconds": 60,          # /status の switch_cost の目安（実測で直す）
              "ttl": 600,                         # 使われないモデルを外すまでの秒（VRAM と RAM を返す）。0 は外さない
+             "concurrency_factor": 2,            # モデルごとの concurrencyLimit = slots × この値（0.7.2）。超えた分は 429 でなく推論器の中で順番待ち
+             "concurrency_min": 10,              # slots が分からない・小さいときの下限（llama-swap の既定 defaultConcurrencyLimit=10 より下げない）
              "start_port": 5800,                 # llama-server に割り当てる口の始まり（SteamShine の 47984〜48010 と重ならない）
              "extra_yaml": ""},                  # llama-swap の設定へそのまま足す（matrix で複数同時など）
     # mmap で読む（--no-mmap・--mlock は既定で使わない。RAM に全部載せない）
@@ -692,6 +694,19 @@ def model_infer_role(m: dict) -> str:
     return ""
 
 
+def concurrency_limit(cfg: dict, m: dict) -> int:
+    """llama-swap のモデルごとの concurrencyLimit（0.7.2）。未指定だと llama-swap は 10 で、超えた分を 429 で返す（2026-12-20 に TaleForge の並列 8 で 258 回）。
+    slots（並列）× concurrency_factor（既定 2）。ただし concurrency_min（既定 10）より下げない（slots が分からない strata などは 10）。モデルの項目の concurrency_limit（1〜1024）で直に指定もできる。"""
+    sw = cfg["swap"]
+    try:
+        slots = max(1, int(m.get("parallel") or 1)) if m.get("runtime") != "strata" else 1
+        factor = int(sw.get("concurrency_factor", 2))
+        floor = int(sw.get("concurrency_min", 10))
+    except (TypeError, ValueError):
+        return 10
+    return min(1024, max(floor, slots * factor, 1))
+
+
 def swap_yaml(cfg: dict) -> str:
     """llama-swap の設定（models の cmd は ${PORT} を llama-swap が割り当てる）。ttl で使われないモデルを外す（VRAM と RAM を返す）。
     strata は cmd に exe・args・port_arg ${PORT} を空白区切りで並べる（値は strata_spec が安全な物だけ通すので引用なし・shell なし）。環境変数は model の env（NAME=VALUE の並び）、
@@ -704,14 +719,14 @@ def swap_yaml(cfg: dict) -> str:
             sp = m["strata"]
             port = sp["port_arg"] + "${PORT}" if sp["port_arg"].endswith("=") else None
             cmd = ([] if not sp["cwd"] else ["/usr/bin/env", "-C", sp["cwd"]]) + [sp["exe"], *sp["args"], *([port] if port else [sp["port_arg"], "${PORT}"])]
-            lines += [f'  {json.dumps(alias)}:', f"    ttl: {ttl}", "    cmd: |", "      " + " ".join(cmd),
+            lines += [f'  {json.dumps(alias)}:', f"    ttl: {ttl}", f"    concurrencyLimit: {concurrency_limit(cfg, m)}", "    cmd: |", "      " + " ".join(cmd),
                       '    proxy: "http://127.0.0.1:${PORT}"', "    checkEndpoint: /health"]
             if sp["env"]:
                 lines += ["    env:"] + [f"      - {json.dumps(e)}" for e in sp["env"]]
             continue
         if m["runtime"] == "radiance":
             rs = m["radiance"]
-            lines += [f'  {json.dumps(alias)}:', f"    ttl: {ttl}", "    cmd: |", "      " + " ".join(radiance_cmd(cfg, rs)),
+            lines += [f'  {json.dumps(alias)}:', f"    ttl: {ttl}", f"    concurrencyLimit: {concurrency_limit(cfg, m)}", "    cmd: |", "      " + " ".join(radiance_cmd(cfg, rs)),
                       # ttl・unload で llama-swap が止めるときは名前で kill（前面の podman だけ殺してもコンテナが残るおそれがあるため）
                       f"    cmdStop: {podman_bin(cfg) or 'podman'} kill {rs['name']}",
                       f'    proxy: "http://127.0.0.1:{rs["port"]}"', "    checkEndpoint: /health"]
@@ -719,7 +734,7 @@ def swap_yaml(cfg: dict) -> str:
         cmd = [os.path.expanduser(ll["binary"]), "--host", "127.0.0.1", "--port", "${PORT}", "-m", m["file"],
                "--parallel", str(m["parallel"]), "-c", str(m["ctx"]), "-ngl", str(m.get("ngl", ll["ngl"])), "--alias", alias, "--metrics",
                *ll["extra_args"], *m["extra_args"]]
-        lines += [f'  {json.dumps(alias)}:', f"    ttl: {ttl}", "    cmd: |"] + ["      " + " ".join(json.dumps(c) if " " in c else c for c in cmd)]
+        lines += [f'  {json.dumps(alias)}:', f"    ttl: {ttl}", f"    concurrencyLimit: {concurrency_limit(cfg, m)}", "    cmd: |"] + ["      " + " ".join(json.dumps(c) if " " in c else c for c in cmd)]
     if cfg["swap"]["extra_yaml"]:
         lines.append(cfg["swap"]["extra_yaml"])
     return "\n".join(lines) + "\n"

@@ -88,6 +88,20 @@ class CmdTests(RadianceBase):
         self.assertIn("    checkEndpoint: /health", y)
         self.assertIn('"a":', y)             # llama.cpp のモデルは残る
 
+    def test_swap_yaml_concurrency_limit_is_explicit(self):
+        """目的: llama-swap の設定の各モデルに concurrencyLimit が入る。radiance は slots×2（8 並列なら 16）、llama.cpp（parallel 2）は下限の 10、
+          strata（slots 不明）は 10。concurrency_factor・concurrency_min の設定で変えられ、下限より下げない。
+        根拠: 2026-12-20 本番でゲーム PC の代理から 429 が 258 回（TaleForge 並列 8）。llama-swap v284 は未指定だとモデルごとに 10 で、超えた分を 429 にする。"""
+        self.with_model()
+        y = nodeagent.swap_yaml(self.cfg)
+        self.assertIn("concurrencyLimit: 16\n", [b for b in y.split("\n  \"") if b.startswith("q4")][0])
+        self.assertIn("concurrencyLimit: 10\n", [b for b in y.split("\n  \"") if b.startswith("a")][0])
+        self.assertEqual(y.count("concurrencyLimit:"), len(nodeagent.available_models(self.cfg)))
+        self.cfg["swap"]["concurrency_factor"] = 3
+        self.assertIn("concurrencyLimit: 24\n", nodeagent.swap_yaml(self.cfg))
+        self.cfg["swap"]["concurrency_factor"] = 0
+        self.assertNotIn("concurrencyLimit: 0", nodeagent.swap_yaml(self.cfg))   # 下限（10）より下げない
+
     def test_network_and_name_options(self):
         """目的: name と network（任意）が反映される。根拠: 実機の起動の形は内部の網へつないでいた。"""
         self.with_model(name="cdnode-radiance-x", network="internal-net")
