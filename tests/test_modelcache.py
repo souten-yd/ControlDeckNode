@@ -127,7 +127,7 @@ class CacheBase(unittest.TestCase):
     def share(self, files, **kw) -> FakeShare:
         s = FakeShare(files, **kw)
         self.shares.append(s)
-        modelcache.save_settings(self.ctx, {"share_url": s.url, "max_gb": 1})
+        modelcache.save_settings(self.ctx, {"share_url": s.url, "max_gb": 1, "reserve_gb": 0})
         return s
 
     def allow(self, ok: bool, reason: str = "", limit: float = 0):
@@ -241,6 +241,139 @@ class FetchTests(CacheBase):
         self.assertTrue((self.models / "x/x-00002-of-00002.gguf").exists())
         self.assertEqual(json.loads(self.conf.read_text())["models"]["x"]["file"], "x/x-00001-of-00002.gguf")
 
+    # ---------------------------------------------------------------- 0.7.1
+    def test_unmanaged_same_name_is_never_overwritten(self):
+        """目的: 置き先に台帳に無い同名のファイル（大きさが違う・同じ）・フォルダ・途中のファイルがあれば、取得を断り（exists_unmanaged）、
+        手で置いた物は 1 バイトも変えず、台帳に勝手に載せない（載ると以後は自動で消される）。
+        根拠: 2026-12-20 ゲーム PC の担当のレビュー（0.7.0 は os.replace で上書きし、同じ大きさなら取らずに「共有由来」と載せて消す対象にした）。"""
+        self.share({"root/m/a.gguf": BLOB, "r2/m/w.bin": BLOB})
+        for content in (b"manual-different-size", BLOB):
+            (self.models / "a.gguf").write_bytes(content)
+            self.fetch(root="root", paths=["m/a.gguf"])
+            self.assertEqual((self.models / "a.gguf").read_bytes(), content)
+            self.assertEqual(modelcache.ledger(self.ctx), {})
+            self.assertEqual(modelcache.read_json(self.ctx.p("job.json"), {})["error"]["code"], "exists_unmanaged")
+            (self.models / "a.gguf").unlink()
+        (self.models / "a.gguf").mkdir()
+        (self.models / "a.gguf/keep").write_text("k")
+        self.fetch(root="root", paths=["m/a.gguf"])
+        self.assertEqual((self.models / "a.gguf/keep").read_text(), "k")
+        self.assertEqual(modelcache.read_json(self.ctx.p("job.json"), {})["error"]["code"], "exists_unmanaged")
+        (self.models / "r2").write_text("a file where a folder is needed")
+        self.fetch(root="r2", dir="m")
+        self.assertEqual((self.models / "r2").read_text(), "a file where a folder is needed")
+        self.assertEqual(modelcache.read_json(self.ctx.p("job.json"), {})["error"]["code"], "exists_unmanaged")
+        self.assertEqual(modelcache.ledger(self.ctx), {})
+
+    def test_refetch_of_own_file_and_crash_leftover_are_allowed(self):
+        """目的: この取得が置いた物（台帳にある・取っている途中で落ちて pending に残っている）は、取り直し・続きができる（手で置いた物と区別する）。
+        根拠: 2026-12-20 レビュー対応。区別がないと、落ちた後の取り直しが永久に断られる。"""
+        self.share({"root/m/a.gguf": BLOB})
+        self.fetch(root="root", paths=["m/a.gguf"])
+        self.assertEqual(self.fetch(root="root", paths=["m/a.gguf"]), 0)
+        self.assertEqual(modelcache.read_json(self.ctx.p("job.json"), {})["state"], "done")
+        (self.models / "b.gguf").write_bytes(BLOB)       # 落ちた後: ファイルは在るが台帳に無い・pending にある
+        modelcache.write_json(self.ctx.p("pending.json"), {"old": ["b.gguf"]})
+        self.share({"root/m/b.gguf": BLOB})
+        self.fetch(root="root", paths=["m/b.gguf"])
+        self.assertIn("b.gguf", modelcache.ledger(self.ctx))
+
+    def test_split_alias_clash_refused(self):
+        """目的: 分割の組の別名が、設定にすでにある別の項目と同じなら断る（利用者の項目を上書きしない）。
+        根拠: 2026-12-20 レビュー対応（register_alias は黙って上書きしていた）。"""
+        self.conf.write_text(json.dumps({"models": {"x": {"file": "other.gguf"}}}))
+        self.share({"root/m/q/x-00001-of-00002.gguf": BLOB, "root/m/q/x-00002-of-00002.gguf": BLOB[:100]})
+        self.fetch(root="root", paths=["m/q/x-00001-of-00002.gguf"])
+        self.assertEqual(modelcache.read_json(self.ctx.p("job.json"), {})["error"]["code"], "alias_exists")
+        self.assertEqual(json.loads(self.conf.read_text())["models"]["x"]["file"], "other.gguf")
+
+    def test_progress_never_exceeds_total_when_resuming(self):
+        """目的: 取得済みのファイルと .part が混じる続きでも、進み具合（bytes_done）は合計を超えず、最後にちょうど合計になる。
+        根拠: 2026-12-20 レビュー（have と _advance が取得済みを二重に数え、100% を超えうる）。"""
+        self.share({"r2/m/a.bin": BLOB, "r2/m/b.bin": BLOB})
+        (self.models / "r2/m").mkdir(parents=True)
+        (self.models / "r2/m/a.bin").write_bytes(BLOB)                       # 前回に取れた
+        (self.models / "r2/m/b.bin.part").write_bytes(BLOB[:10000])          # 途中
+        (self.models / "r2/m/b.bin.part.json").write_text(json.dumps({"etag": f'"{len(BLOB):x}"', "size": len(BLOB), "src": "r2/m/b.bin"}))
+        modelcache.write_json(self.ctx.p("pending.json"), {"old": ["r2/m/a.bin", "r2/m/b.bin"]})
+        seen = []
+        orig = modelcache.Runner.save_job
+
+        def spy(run, force=False, **kw):
+            orig(run, force, **kw)
+            seen.append((run.job.get("bytes_done", 0), run.job.get("bytes_total", 0)))
+        with mock.patch.object(modelcache.Runner, "save_job", spy):
+            self.fetch(root="r2", dir="m")
+        self.assertTrue(all(d <= t for d, t in seen if t), seen[-5:])
+        job = modelcache.read_json(self.ctx.p("job.json"), {})
+        self.assertEqual((job["state"], job["bytes_done"], job["bytes_total"]), ("done", 2 * len(BLOB), 2 * len(BLOB)))
+
+    def test_units_split_weights_per_file_and_fetch_one(self):
+        """目的: フォルダの中に重み（.rad）が複数あれば、1 つずつ選べる単位（共通のファイルつき）で出し、1 つだけ取れる。Q6 と Q4 は別の台帳の件になり、
+        片方を消しても共通のファイルは残る。重みが 1 つのフォルダは今までどおりフォルダ単位。
+        根拠: 2026-12-20 レビュー（フォルダ単位だけで Q6 と Q4 がまとめて取れた。Radiance のモデルはフォルダの中の 1 ファイル）。"""
+        sh = self.share({"rad/m/Q6.rad": BLOB, "rad/m/Q4.rad": BLOB[:5000], "rad/m/tok.json": b"{}", "rad/one/w.rad": b"w", "rad/one/c.json": b"{}"})
+        us = modelcache.units(modelcache.fetch_listing(sh.url))
+        files = sorted(u["label"] for u in us if u["kind"] == "file")
+        self.assertEqual(files, ["m/Q4.rad", "m/Q6.rad"])
+        self.assertEqual([u["kind"] for u in us if u["model"] == "one"], ["folder"])
+        q4 = [u for u in us if u["label"] == "m/Q4.rad"][0]
+        self.assertEqual(q4["paths"], ["m/Q4.rad", "m/tok.json"])
+        self.assertEqual(q4["size"], 5000 + 2)
+        self.fetch(root="rad", paths=q4["paths"])
+        self.assertTrue((self.models / "rad/m/Q4.rad").exists())
+        self.assertTrue((self.models / "rad/m/tok.json").exists())
+        self.assertFalse((self.models / "rad/m/Q6.rad").exists())
+        self.fetch(root="rad", paths=["m/Q6.rad", "m/tok.json"])
+        self.assertEqual(sorted(modelcache.ledger(self.ctx)), ["rad/m/Q4.rad", "rad/m/Q6.rad"])
+        with modelcache.locked(self.ctx):
+            modelcache.evict_entry(self.ctx, "rad/m/Q4.rad", "manual")
+        self.assertFalse((self.models / "rad/m/Q4.rad").exists())
+        self.assertTrue((self.models / "rad/m/tok.json").exists())
+        self.assertTrue((self.models / "rad/m/Q6.rad").exists())
+
+    def test_worker_records_priority(self):
+        """目的: 取得の作業は CPU を nice 19・IO を idle に下げ、結果（できなかった場合の理由も）を job.json の priority に残す。
+        根拠: 2026-12-20 レビュー（コメントは「IO の優先度も最低に」なのに os.nice だけだった）。"""
+        self.share({"root/m/a.gguf": BLOB})
+        with mock.patch.object(modelcache, "set_io_idle", return_value="idle"):
+            self.fetch(root="root", paths=["m/a.gguf"])
+        pr = modelcache.read_json(self.ctx.p("job.json"), {})["priority"]
+        self.assertEqual(pr["io"], "idle")
+        self.assertIn("nice", pr)
+
+    def test_set_io_idle_real_and_fallbacks(self):
+        """目的: ioprio_set（ctypes の syscall・root 不要）で idle にでき、読み戻して確かめる。syscall が使えない環境では ionice、それも無ければ
+        「unavailable: 理由」と記録する（黙って成功にしない）。
+        根拠: 2026-12-20 レビュー。標準ライブラリだけ（AGENTS.md）。"""
+        import subprocess as sp
+        got = modelcache.set_io_idle()
+        self.assertTrue(got in ("idle", "ionice") or got.startswith("unavailable"), got)
+        if got == "idle":
+            libc = __import__("ctypes").CDLL(None, use_errno=True)
+            nums = modelcache._IOPRIO_SYSCALLS[__import__("platform").machine().lower()]
+            self.assertEqual(libc.syscall(nums[1], 1, 0) >> 13, 3)
+        with mock.patch("platform.machine", return_value="mips"), mock.patch.object(modelcache.shutil, "which", return_value=None):
+            self.assertTrue(modelcache.set_io_idle().startswith("unavailable"))
+        with mock.patch("platform.machine", return_value="mips"), mock.patch.object(modelcache.shutil, "which", return_value="/bin/ionice"), \
+                mock.patch.object(sp, "run", return_value=mock.Mock(returncode=0)) as run:
+            self.assertEqual(modelcache.set_io_idle(), "ionice")
+            self.assertEqual(run.call_args[0][0][:3], ["/bin/ionice", "-c", "3"])
+
+    def test_reserve_default_and_disk_check(self):
+        """目的: reserve_gb の既定は 60（ゲームの分を残す）。手動の上限のときも、取ったあとの空きが reserve_gb を下回る取得は too_big で断る
+        （自動の上限の計算と同じ値を使う）。
+        根拠: 2026-12-20 ゲーム PC の担当の勧め（ゲームの分を見て 60GB を残す）。"""
+        self.assertEqual(modelcache.SETTINGS_DEFAULT["reserve_gb"], 60)
+        modelcache.save_settings(self.ctx, {"max_gb": 1000, "reserve_gb": 10 ** 5})
+        with modelcache.locked(self.ctx):
+            with self.assertRaises(modelcache.CacheError) as cm:
+                modelcache.make_room(self.ctx, 1000)
+        self.assertEqual(cm.exception.code, "too_big")
+        modelcache.save_settings(self.ctx, {"reserve_gb": 0})
+        with modelcache.locked(self.ctx):
+            self.assertEqual(modelcache.make_room(self.ctx, 1000)["evicted"], [])
+
     def test_units_groups_shards_and_folders(self):
         """目的: 一覧から「取れる単位」を作る（GGUF 1 つ・分割は 1 組・GGUF 以外が混じるモデルはフォルダ）。
         根拠: 2026-12-20 依頼（モデルを選ぶ）。"""
@@ -272,7 +405,7 @@ class FetchTests(CacheBase):
 class EvictTests(CacheBase):
     def setUp(self):
         super().setUp()
-        modelcache.save_settings(self.ctx, {"max_gb": 1000 / 1e9})        # 上限 1000 バイト
+        modelcache.save_settings(self.ctx, {"max_gb": 1000 / 1e9, "reserve_gb": 0})        # 上限 1000 バイト（空きの確認は別の試験）
 
     def names(self):
         return sorted(modelcache.ledger(self.ctx))
@@ -331,17 +464,75 @@ class EvictTests(CacheBase):
         self.assertEqual(cm.exception.code, "over_limit")
         self.assertEqual(self.names(), ["a.gguf"])
 
-    def test_fetch_makes_room_and_unregisters_config(self):
-        """目的: 取得が上限を超えるときは古い物を消し、消したファイルを指す設定の models の項目も外す。
-        根拠: 2026-12-20 依頼 2。残すと起動で探して見つからない。"""
-        self.put_entry("old.gguf", 500, time.time() - 99999)
-        self.conf.write_text(json.dumps({"models": {"oldie": {"file": "old.gguf"}}}))
+    def test_fetch_makes_room_and_unregisters_own_alias(self):
+        """目的: 取得が上限を超えるときは古い物を消し、この取得が自分で登録した別名（分割した GGUF の組）だけは設定からも外す。
+        根拠: 2026-12-20 依頼 2（残すと起動で探して見つからない）。0.7.1 で、利用者が書いた設定の指す物は消さない決まりになったので、自分で登録した別名だけが対象。"""
+        (self.models / "q").mkdir()
+        (self.models / "q/x-00001-of-00002.gguf").write_bytes(b"x" * 500)
+        with modelcache.locked(self.ctx):
+            modelcache.write_json(self.ctx.p("ledger.json"), {"q/x-00001-of-00002.gguf": {
+                "name": "x", "root": "r", "src": "s", "files": ["q/x-00001-of-00002.gguf"], "size": 500, "fetched_at": time.time() - 99999,
+                "verified": True, "pinned": False, "mode": "gguf", "alias": "x"}})
+        self.conf.write_text(json.dumps({"models": {"x": {"file": "q/x-00001-of-00002.gguf"}}}))
         self.cfg["models"] = {}
         self.share({"root/m/new.gguf": b"n" * 700})
-        modelcache.save_settings(self.ctx, {"max_gb": 1000 / 1e9})
+        modelcache.save_settings(self.ctx, {"max_gb": 1000 / 1e9, "reserve_gb": 0})
         self.fetch(root="root", paths=["m/new.gguf"])
         self.assertEqual(self.names(), ["new.gguf"])
-        self.assertNotIn("oldie", json.loads(self.conf.read_text()).get("models", {}))
+        self.assertNotIn("x", json.loads(self.conf.read_text()).get("models", {}))
+
+    def _write_conf(self, models: dict):
+        raw = json.loads(self.conf.read_text())
+        raw["models"] = models
+        self.conf.write_text(json.dumps(raw))
+        self.cfg["models"] = models
+
+    def test_config_refs_cover_every_runtime_shape(self):
+        """目的: 設定の models が指す物は、形を問わず 1 つの関数（config_refs）が拾う: llama.cpp の file（相対・絶対）・radiance の model_dir・config・
+        strata の control・run_config（JSON の中の値も）・args の中の値。models_dir の外・models_dir 自身は拾わない。
+        根拠: 2026-12-20 レビュー（_unregister は file しか見ず、model_dir・control・run_config が指す物を消しても設定の項目が残った）。"""
+        md = self.ctx.models_dir
+        rc = self.tmp / "run.json"
+        rc.write_text(json.dumps({"native": f"{md}/strata/q/w.bin", "other": "/nowhere/x", "n": 3}))
+        self._write_conf({
+            "l1": {"file": "rel.gguf"}, "l2": {"file": f"{md}/abs.gguf"},
+            "r": {"runtime": "radiance", "model_dir": f"{md}/rad/m", "config": "/etc/none.yaml"},
+            "s": {"runtime": "strata", "control": f"{md}/ctl", "run_config": str(rc), "args": f"--pack {md}/pk --x=1"},
+            "out": {"file": "/elsewhere/x.gguf"}, "root": {"model_dir": md}})
+        got = {(a, os.path.relpath(r, md)) for a, r in modelcache.config_refs(self.ctx)}
+        self.assertEqual(got, {("l1", "rel.gguf"), ("l2", "abs.gguf"), ("r", "rad/m"), ("s", "ctl"), ("s", "strata/q/w.bin"), ("s", "pk")})
+
+    def test_referenced_by_config_is_never_evicted_or_removed(self):
+        """目的: 設定の models（radiance の model_dir・strata の run_config 経由・llama.cpp の file など、どの形でも）が指している物は、容量が足りなくても
+        自動で消さず、手で消そうとしたら in_use で断り、ファイルも設定も残す。使っていない物は今までどおり消える。画面の items に in_use が出る。
+        根拠: 2026-12-20 レビュー（ttl で下りて 10 分たった .rad が追い出しの候補になり、model_dir を指す設定の項目だけ残った）。"""
+        old = time.time() - 99999
+        (self.models / "rad/m").mkdir(parents=True)
+        for eid, size in (("rad/m/Q6.rad", 400), ("l.gguf", 300), ("free.gguf", 300)):
+            (self.models / eid).write_bytes(b"x" * size)
+        with modelcache.locked(self.ctx):
+            led = {}
+            for eid, size, extra in (("rad/m/Q6.rad", 400, {"mode": "tree", "paths_mode": True}), ("l.gguf", 300, {}), ("free.gguf", 300, {})):
+                led[eid] = {"name": eid, "root": "r", "src": eid, "files": [eid], "size": size, "fetched_at": old, "verified": True, "pinned": False, **extra}
+            modelcache.write_json(self.ctx.p("ledger.json"), led)
+        self._write_conf({"r": {"runtime": "radiance", "model_dir": f"{self.ctx.models_dir}/rad/m", "config": "/c.yaml"}, "l": {"file": "l.gguf"}})
+        st = modelcache.state(self.ctx)
+        self.assertEqual({i["id"]: i["in_use"] for i in st["items"]}, {"rad/m/Q6.rad": True, "l.gguf": True, "free.gguf": False})
+        with modelcache.locked(self.ctx):
+            self.assertEqual(modelcache.make_room(self.ctx, 300)["evicted"], ["free.gguf"])
+            with self.assertRaises(modelcache.CacheError) as cm:
+                modelcache.make_room(self.ctx, 900)
+            self.assertEqual(cm.exception.code, "too_big")
+        for eid in ("rad/m/Q6.rad", "l.gguf"):
+            with self.assertRaises(modelcache.CacheError) as cm:
+                modelcache.remove_item(self.ctx, eid)
+            self.assertEqual(cm.exception.code, "in_use")
+        self.assertEqual(agentops.op_cache_remove({"config": str(self.conf), "peer": "t", "args": {"id": "l.gguf"}})["code"], 409)
+        self.assertTrue((self.models / "rad/m/Q6.rad").exists() and (self.models / "l.gguf").exists())
+        self.assertEqual(sorted(json.loads(self.conf.read_text())["models"]), ["l", "r"])
+        self._write_conf({})                              # 設定から外せば消せる
+        modelcache.remove_item(self.ctx, "l.gguf")
+        self.assertFalse((self.models / "l.gguf").exists())
 
     def test_pin_and_remove_ops(self):
         """目的: cache_pin で固定・解除、cache_remove で手動の削除（読み込み中は断る）、手で置いた物は対象外。
@@ -412,6 +603,32 @@ class CoreTests(AgentCase):
         self.assertTrue(c["allow"])
         self.assertEqual(c["limit_bps"], 4 * 125000)
         self.assertEqual(len(self.spawned), 1)
+
+    def test_inference_waits_by_default(self):
+        """目的: 推論の依頼が走っている間（と終わって 20 秒の間）は、取得を待つ（allow=false・reason=inference・作業を起こさない）。
+        根拠: 2026-12-20 レビュー（_fetch_allow が inflight を見ていなかった）。Qwen4 の Radiance は n-gram の表を同じ NVMe から読むので取り合いを避ける。"""
+        with mock.patch.object(self.sup.inflight, "count", return_value=1):
+            self.sup._fetch_tick(self.clock[0])
+        self.assertEqual(self.spawned, [])
+        c = self.control()
+        self.assertFalse(c["allow"])
+        self.assertEqual(c["reason"], "inference")
+        self.clock[0] += 5                                       # 終わった直後はまだ待つ
+        self.assertEqual(self.sup._fetch_allow(), (False, "inference", 0.0))
+        self.clock[0] += 30                                      # 空いたら取る
+        self.assertEqual(self.sup._fetch_allow(), (True, "", 0.0))
+
+    def test_inference_throttle_setting(self):
+        """目的: infer_policy=throttle なら、推論中も infer_limit_mbps に絞って取る（ほかの上限があれば小さい方）。
+        根拠: 2026-12-20 依頼（設定で、帯域を絞って取ることもできる）。"""
+        modelcache.save_settings(self.ctx, {"infer_policy": "throttle", "infer_limit_mbps": 4, "limit_mbps": 100})
+        with mock.patch.object(self.sup.inflight, "count", return_value=2):
+            self.assertEqual(self.sup._fetch_allow(), (True, "", 4 * 125000.0))
+        modelcache.save_settings(self.ctx, {"limit_mbps": 2})
+        self.sup._infer_last = self.clock[0]
+        self.assertEqual(self.sup._fetch_allow(), (True, "", 2 * 125000.0))
+        with self.assertRaises(modelcache.CacheError):
+            modelcache.save_settings(self.ctx, {"infer_policy": "bogus"})
 
     def test_usage_written_for_loaded_model(self):
         """目的: 読み込み中のモデルを usage.json（相対パス）へ記録する。取ったモデルを古い順に消す判断の元。

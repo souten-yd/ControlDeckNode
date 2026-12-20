@@ -34,7 +34,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gamedetect  # noqa: E402
 
-__version__ = "0.7.0"  # 版の置き場はここ 1 か所（packaging/package.py と Release のタグ v<版> がこれを読む）
+__version__ = "0.7.1"  # 版の置き場はここ 1 か所（packaging/package.py と Release のタグ v<版> がこれを読む）
 def _installed_version() -> str:
     """版のフォルダの VERSION（パッケージが書く。開発用の版 <版>-dev.<時刻> もここ）。無ければ __version__。"""
     try:
@@ -1155,6 +1155,7 @@ class Supervisor:
         # モデルの取得（modelcache.py の作業を起こす・止める。芯が持つのは判定と control ファイルの書き出しだけ）
         self.fetch_proc = None
         self.fetch_retry_at = 0.0
+        self._infer_last = -1e9               # 推論の依頼が最後に走っていた時刻（取得を待たせる判定。_fetch_allow）
         self._fetch_ctl: tuple[float, str] = (0.0, "")
         self._small: dict[str, tuple[tuple, object]] = {}
         self._usage_sig: tuple = ()
@@ -1769,12 +1770,24 @@ class Supervisor:
             reason = "power"
         elif self.manual_disabled():
             reason = "manual"
+        # 推論の依頼が走っている間（と終わって INFER_GRACE_S 秒の間）は待つ（既定）。infer_policy=throttle なら infer_limit_mbps に絞って取る。
+        # Qwen4 の Radiance は n-gram の表を同じ NVMe から読むので、読み書きを取り合わない。
+        now = self.clock()
+        if self.inflight.count():
+            self._infer_last = now
+        infer = now - self._infer_last < 20.0
         if reason is None:
-            return True, "", float(st.get("limit_mbps") or 0) * 125000.0
-        if reason in ("gaming", "streaming") and st.get("fetch_while_gaming"):
+            lim = float(st.get("limit_mbps") or 0) * 125000.0
+        elif reason in ("gaming", "streaming") and st.get("fetch_while_gaming"):
             lim = float(st.get("gaming_limit_mbps", 8) or 8) * 125000.0
-            return True, reason, lim
-        return False, reason, 0.0
+        else:
+            return False, reason, 0.0
+        if infer:
+            if st.get("infer_policy", "wait") != "throttle":
+                return False, "inference", 0.0
+            il = float(st.get("infer_limit_mbps", 16) or 16) * 125000.0
+            lim = min(lim, il) if lim else il
+        return True, reason or "", lim
 
     def _fetch_tick(self, now: float) -> None:
         if self.cd:

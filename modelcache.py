@@ -9,7 +9,10 @@
 - 取るのは model-share の /files だけ。置き先は models_dir の中だけ（.. ・絶対パス・リンクを断る・realpath が models_dir の下かを確かめる）。
 - 取った物は .part に書き、大きさと sha256（共有に計算済みがあれば）を照らしてから置き換える。照らせないとき（共有に sha256 が無い）は
   「照合なし」と記録して画面に出す。
-- 手で置いたモデル（共有から取っていない物）・固定したもの・読み込み中のものは自動では消さない。
+- 手で置いたモデル（共有から取っていない物）・固定したもの・読み込み中のものは自動では消さない。台帳に無い同名のファイル・フォルダが
+  置き先にあれば取得を断る（上書きしない・台帳に勝手に載せない。0.7.1）。
+- 設定の models（どのランタイムの形でも）が指している物は、自動でも手でも消さない（0.7.1。参照を集める関数は config_refs の 1 か所）。
+- 推論の依頼が走っている間は取らず待つ（既定。設定で帯域を絞って取ることもできる）。CPU と IO の優先度は最低（IO は ioprio の idle）。
 - 作った機械の絶対パスが書き込まれた派生（台帳 #33。Strata など）は、取る前に見つけて断る（置き換えない）。
 - ゲーム中・配信中は取らない（既定）。芯が runtime の control ファイルへ「いま取ってよいか」を書き、作業はそれを見て自分で止まる
   （.part は残る。次に取ってよくなったら続きから）。
@@ -32,12 +35,17 @@ from urllib.parse import quote, urlsplit
 SETTINGS_DEFAULT = {
     "share_url": "",              # 例 http://192.168.68.10:8789（ControlDeck がペア・設定の保存のときに送る。画面でも変えられる）
     "max_gb": 0,                  # 保存の上限（GB）。0 は自動（空きと保存中の合計の 50%・全体の空きが reserve_gb を下回らない範囲）
-    "reserve_gb": 30,             # 自動のとき、ディスクの空きとして残す量（ゲームなどの分）
+    "reserve_gb": 60,             # ディスクの空きとして残す量（ゲームなどの分。自動の上限の計算にも、手動の上限のときの取得の可否にも使う）
     "auto_evict": True,           # 上限を超えるとき、古い物から自動で消す（固定・読み込み中・手で置いた物は消さない）
     "fetch_while_gaming": False,  # ゲーム中・配信中も取るか（既定は止める）
     "gaming_limit_mbps": 8,       # ゲーム中も取る設定のときの帯域の上限（Mbit/s）
     "limit_mbps": 0,              # ふだんの帯域の上限（Mbit/s）。0 は絞らない
+    "infer_policy": "wait",       # 推論の依頼が走っている間: wait（待つ）か throttle（infer_limit_mbps に絞って取る）
+    "infer_limit_mbps": 16,       # infer_policy が throttle のときの帯域の上限（Mbit/s）
 }
+INFER_POLICIES = ("wait", "throttle")
+INFER_GRACE_S = 20.0             # 推論の依頼が終わってからこれだけ空いて初めて取る（短い間隔の依頼のたびに作業を起こし直さない）
+WEIGHT_EXT = (".rad",)           # 1 ファイルずつ選べる重みの拡張子（フォルダの中に複数あるとき）
 QUEUE_MAX = 8
 PATHS_MAX = 64
 FILES_MAX = 2000
@@ -198,11 +206,14 @@ def save_settings(ctx: Ctx, patch: dict) -> dict:
                 v = validate_share_url(v)
             elif k in ("auto_evict", "fetch_while_gaming"):
                 v = bool(v)
+            elif k == "infer_policy":
+                if v not in INFER_POLICIES:
+                    raise CacheError("bad_value", "infer_policy は wait か throttle です")
             elif k == "max_gb":
                 v = _num(v, 0, 100000, "max_gb")
             elif k == "reserve_gb":
                 v = _num(v, 0, 100000, "reserve_gb")
-            elif k in ("limit_mbps", "gaming_limit_mbps"):
+            elif k in ("limit_mbps", "gaming_limit_mbps", "infer_limit_mbps"):
                 v = _num(v, 0, 100000, k)
             cur[k] = v
             saved[k] = v
@@ -211,7 +222,8 @@ def save_settings(ctx: Ctx, patch: dict) -> dict:
 
 
 def limit_bytes(ctx: Ctx, st: dict, managed: int) -> tuple[int, str]:
-    """保存の上限。max_gb>0 ならその値、0 なら自動（空きと保存中の合計の 50%・空きに reserve_gb を残す）。"""
+    """保存の上限。max_gb>0 ならその値、0 なら自動（空きと保存中の合計の 50%・空きに reserve_gb を残す）。
+    手動のときも、取る前のディスクの空きの確認（make_room）では reserve_gb を残す。"""
     if float(st["max_gb"]) > 0:
         return int(float(st["max_gb"]) * 1e9), "manual"
     free = shutil.disk_usage(ctx.models_dir if os.path.isdir(ctx.models_dir) else os.path.dirname(ctx.models_dir) or "/").free
@@ -271,6 +283,7 @@ def state(ctx: Ctx, config_models: dict | None = None) -> dict:
     led, use = ledger(ctx), usage(ctx)
     items, managed = [], 0
     known: set[str] = set()
+    refs = config_refs(ctx)
     for eid, e in sorted(led.items()):
         e = {**e, "id": eid}
         exists = [f for f in e["files"] if os.path.isfile(os.path.join(ctx.models_dir, f))]
@@ -282,7 +295,7 @@ def state(ctx: Ctx, config_models: dict | None = None) -> dict:
         items.append({"id": eid, "name": e.get("name") or os.path.basename(eid), "size": size, "origin": "share", "pinned": bool(e.get("pinned")),
                       "fetched_at": e.get("fetched_at"), "last_used_at": entry_last_used(e, use) or None,
                       "loaded": entry_loaded(e, use), "verified": e.get("verified"), "files": len(e["files"]),
-                      "source": f"{e.get('root')}/{e.get('src')}"})
+                      "source": f"{e.get('root')}/{e.get('src')}", "in_use": bool(entry_users(ctx, eid, e, refs))})
     try:
         names = sorted(n for n in os.listdir(ctx.models_dir) if n.endswith(".gguf"))
     except OSError:
@@ -296,7 +309,8 @@ def state(ctx: Ctx, config_models: dict | None = None) -> dict:
             continue
         used = (use.get("used") or {}).get(n)
         items.append({"id": n, "name": n[:-5], "size": size, "origin": "manual", "pinned": True, "fetched_at": None, "last_used_at": used,
-                      "loaded": n in (use.get("loaded") or []), "verified": None, "files": 1, "source": ""})
+                      "loaded": n in (use.get("loaded") or []), "verified": None, "files": 1, "source": "",
+                      "in_use": any(r == os.path.join(ctx.models_dir, n) for _a, r in refs)})
     limit, source = limit_bytes(ctx, st, managed)
     try:
         du = shutil.disk_usage(ctx.models_dir if os.path.isdir(ctx.models_dir) else os.path.dirname(ctx.models_dir) or "/")
@@ -316,10 +330,119 @@ def set_pin(ctx: Ctx, eid: str, pinned: bool) -> None:
         write_json(ctx.p("ledger.json"), led)
 
 
+# ---------------------------------------------------------------- 設定が使っている物（0.7.1。参照を集めるのはここだけ）
+_PATH_TOKEN = re.compile(r"(?:(?<=[\s=,:\"'])|^)(~?/[^\s\"',:=]+)")
+
+
+def _walk_strs(o, key: str, out: list, depth: int = 0) -> None:
+    if depth > 8:
+        return
+    if isinstance(o, str):
+        out.append((key, o))
+    elif isinstance(o, dict):
+        for k, v in o.items():
+            _walk_strs(v, str(k), out, depth + 1)
+    elif isinstance(o, (list, tuple)):
+        for v in o:
+            _walk_strs(v, key, out, depth + 1)
+
+
+def _config_models(ctx: Ctx) -> dict:
+    path = ctx.cfg.get("_config_path")
+    if path and os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                m = json.load(f).get("models")
+            if isinstance(m, dict):
+                return m
+        except (OSError, ValueError, AttributeError):
+            pass
+    m = ctx.cfg.get("models")
+    return m if isinstance(m, dict) else {}
+
+
+def _file_paths(path: str, md: str) -> list[str]:
+    """run_config（JSON）・config（YAML など）の中に書かれた models_dir 配下の絶対パス（読むだけ・1 MiB まで）。"""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            txt = f.read(1 << 20)
+    except OSError:
+        return []
+    return [m.group(1) for m in _PATH_TOKEN.finditer(txt) if os.path.expanduser(m.group(1)).startswith(md + os.sep)]
+
+
+def config_refs(ctx: Ctx) -> list[tuple[str, str]]:
+    """設定の models が指しているパス（別名・絶対パス）。形を問わず、どのランタイム（llama.cpp の file・radiance の model_dir・config・
+    strata の control・run_config・args の中の値・run_config の JSON の中の値など）の値でも、絶対パス（~ 付きも）と、
+    file・model_dir の相対（models_dir から）を拾う。models_dir の外・models_dir 自身は返さない。"""
+    md = ctx.models_dir
+    refs: list[tuple[str, str]] = []
+    for alias, m in _config_models(ctx).items():
+        if not isinstance(m, dict):
+            continue
+        strs: list[tuple[str, str]] = []
+        _walk_strs(m, "", strs)
+        cand: list[str] = []
+        for key, v in strs:
+            if key in ("file", "model_dir") and v and not v.startswith(("/", "~")):
+                cand.append(os.path.join(md, v))
+            for mm in _PATH_TOKEN.finditer(v):
+                cand.append(mm.group(1))
+            if key in ("run_config", "config") and v.startswith(("/", "~")):
+                cand += _file_paths(os.path.expanduser(v), md)
+        for c in cand:
+            r = os.path.realpath(os.path.expanduser(c))
+            if r.startswith(md + os.sep):
+                refs.append((str(alias), r))
+    return refs
+
+
+def entry_alias(e: dict) -> str:
+    """この取得が自分で設定へ登録した別名（分割した GGUF の組だけ）。これが指すだけなら「使われている」とは数えない。"""
+    if e.get("alias"):
+        return str(e["alias"])
+    if e.get("mode") == "gguf" and len(e.get("files") or []) > 1:
+        sm = SHARD_RE.match(os.path.basename(e["files"][0]))
+        return alias_name(sm["stem"]) if sm else ""
+    return ""
+
+
+def alias_name(stem: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]", "-", stem)[:64]
+
+
+def entry_users(ctx: Ctx, eid: str, e: dict, refs: list[tuple[str, str]]) -> list[str]:
+    """台帳の 1 件を使っている設定の別名（無ければ空）。ファイル・それを含むフォルダ・フォルダごとの取得なら中の物。"""
+    md, own = ctx.models_dir, entry_alias(e)
+    files = [os.path.normpath(os.path.join(md, f)) for f in e.get("files") or []]
+    folder = os.path.normpath(os.path.join(md, eid)) if e.get("mode") == "tree" and not e.get("paths_mode") else ""
+    users: set[str] = set()
+    for alias, r in refs:
+        if own and alias == own:
+            continue
+        if any(r == f or f.startswith(r + os.sep) for f in files) or (folder and (r == folder or r.startswith(folder + os.sep) or folder.startswith(r + os.sep))):
+            users.add(alias)
+    return sorted(users)
+
+
+def owned_rels(ctx: Ctx) -> set[str]:
+    """この取得が置いた（置いている途中の）ファイルの相対パス。台帳の files と、取得の途中の pending。"""
+    owned: set[str] = set()
+    for e in ledger(ctx).values():
+        owned.update(e.get("files") or [])
+    for rels in read_json(ctx.p("pending.json"), {}).values():
+        if isinstance(rels, list):
+            owned.update(str(r) for r in rels)
+    return owned
+
+
 # ---------------------------------------------------------------- 消す
-def _drop_files(ctx: Ctx, e: dict) -> int:
+def _drop_files(ctx: Ctx, e: dict, keep: set | None = None) -> int:
+    """keep は別の台帳の件も持っているファイル（フォルダの共通のファイル）。消さない。"""
     freed = 0
     for rel in e["files"]:
+        if keep and rel in keep:
+            continue
         path = os.path.join(ctx.models_dir, rel)
         if os.path.islink(path) or not _inside(os.path.dirname(path), ctx.models_dir):
             continue
@@ -373,11 +496,15 @@ def _unregister(ctx: Ctx, e: dict) -> bool:
 def evict_entry(ctx: Ctx, eid: str, reason: str, peer: str = "") -> int:
     """台帳の 1 件を消す（ロックの中で呼ぶ）。戻りは空けた大きさ。"""
     led = ledger(ctx)
-    e = led.pop(eid, None)
+    e = led.get(eid)
     if e is None:
         return 0
     e = {**e, "id": eid}
-    freed = _drop_files(ctx, e)
+    if entry_users(ctx, eid, e, config_refs(ctx)):        # 設定が使っている物は消さない（呼び出し側で先に断る・除くが、最後の砦）
+        return 0
+    led.pop(eid)
+    keep = {f for k, o in led.items() for f in o.get("files") or []}
+    freed = _drop_files(ctx, e, keep)
     _unregister(ctx, e)
     write_json(ctx.p("ledger.json"), led)
     mark_reload(ctx)
@@ -406,17 +533,20 @@ def make_room(ctx: Ctx, need: int, protect: tuple = (), dry: bool = False, peer:
     except OSError:
         free = 0
     over = managed + need - limit
-    disk_short = need + MIN_FREE - free
+    disk_short = need + max(MIN_FREE, int(float(st["reserve_gb"]) * 1e9)) - free
     if over <= 0 and disk_short <= 0:
         return {"evicted": [], "freed": 0}
     if not st["auto_evict"]:
         raise CacheError("over_limit", "保存の上限を超えます（自動で消す設定が切れています）。上限を上げるか、不要なモデルを消してください", 409)
     now = time.time()
     cands = []
+    refs = config_refs(ctx)
     for eid, e in led.items():
         e = {**e, "id": eid}
         last = entry_last_used(e, use)
         if e.get("pinned") or eid in protect or entry_loaded(e, use) or (last and now - last < RECENT_USE_S and use.get("used")):
+            continue
+        if entry_users(ctx, eid, e, refs):
             continue
         cands.append((last, eid, int(e.get("size") or 0)))
     cands.sort()
@@ -428,7 +558,7 @@ def make_room(ctx: Ctx, need: int, protect: tuple = (), dry: bool = False, peer:
         pick.append(eid)
         got += size
     if got < need_free:
-        raise CacheError("too_big", f"消してよい物を全部消しても {need // 10 ** 9} GB を置けません（上限か空きが足りません。固定・使用中の物は消しません）", 409)
+        raise CacheError("too_big", f"消してよい物を全部消しても {need / 1e9:.1f} GB を置けません（上限か空き〔reserve_gb の分を残す〕が足りません。固定・使用中・設定が使っている物は消しません）", 409)
     if dry:
         return {"evicted": pick, "freed": got}
     freed = 0
@@ -444,6 +574,9 @@ def remove_item(ctx: Ctx, eid: str, peer: str = "") -> int:
             raise CacheError("not_found", "共有から取ったモデルの中にありません（手で置いた物はここでは消しません）", 404)
         if entry_loaded({**led[eid], "id": eid}, use):
             raise CacheError("loaded", "読み込み中のモデルです。外してから", 409)
+        users = entry_users(ctx, eid, {**led[eid], "id": eid}, config_refs(ctx))
+        if users:
+            raise CacheError("in_use", "設定のモデル（" + "・".join(users[:5]) + "）が使っているので消せません。先に設定から外してください", 409)
         return evict_entry(ctx, eid, "manual", peer)
 
 
@@ -543,7 +676,8 @@ def fetch_listing(base: str, timeout: float = 15.0) -> list[dict]:
 
 
 def units(roots: list[dict]) -> list[dict]:
-    """一覧から「取れる単位」を作る: GGUF 1 つ（分割は 1 組）・フォルダ（GGUF 以外が混じるモデルの全部）。"""
+    """一覧から「取れる単位」を作る: GGUF 1 つ（分割は 1 組）・フォルダ（GGUF 以外が混じるモデルの全部）・
+    file（フォルダの中に重み〔.rad〕が複数あるとき、その 1 つ＋共通のファイル。0.7.1）。"""
     out: list[dict] = []
     for r in roots:
         rn = str(r.get("name") or "")
@@ -568,6 +702,15 @@ def units(roots: list[dict]) -> list[dict]:
                     out.append({"kind": "gguf", "root": rn, "model": m["name"], "label": sm["stem"], "size": size, "paths": paths, "files": len(paths)})
                 else:
                     out.append({"kind": "gguf", "root": rn, "model": m["name"], "label": os.path.basename(p)[:-5], "size": f["size"], "paths": [p], "files": 1})
+            weights = [f for f in others if f["path"].lower().endswith(WEIGHT_EXT)]
+            if len(weights) > 1:       # 重みが複数（Q6 と Q4 など）: 1 つずつ選べる。共通のファイル（設定・トークナイザなど）は一緒に付ける
+                common = [f for f in files if f not in weights and not f["path"].endswith((".done", ".sha256"))]
+                if len(common) + 1 <= PATHS_MAX:
+                    for w in sorted(weights, key=lambda x: x["path"]):
+                        paths = [w["path"]] + sorted(c["path"] for c in common)
+                        out.append({"kind": "file", "root": rn, "model": m["name"], "label": f"{m['name']}/{os.path.basename(w['path'])}",
+                                    "size": int(w.get("size") or 0) + sum(int(c.get("size") or 0) for c in common), "paths": paths, "files": len(paths)})
+                    continue
             if others:
                 out.append({"kind": "folder", "root": rn, "model": m["name"], "label": m["name"], "size": int(m.get("size") or sum(f["size"] for f in files)),
                             "dir": m["name"], "files": len(files)})
@@ -603,6 +746,7 @@ class Runner:
         self._job_at = 0.0
         self._rate_t, self._rate_b = clock(), 0
         self._speed = 0.0
+        self.prio: dict = {}
 
     # ---- control・進み具合
     def control(self) -> dict:
@@ -632,6 +776,8 @@ class Runner:
         if force or now - self._job_at >= 1.0:
             self._job_at = now
             self.job["updated_at"] = self.clock()
+            if self.prio:
+                self.job["priority"] = self.prio
             write_json(self.ctx.p("job.json"), self.job)
 
     def throttle(self, nbytes: int) -> None:
@@ -683,6 +829,8 @@ class Runner:
                     want.append(p)
             files = sorted(set(want))
             mode = "gguf" if all(p.endswith(".gguf") for p in files) else "tree"
+            if any(p.endswith(".sha256") for p in files):
+                raise CacheError("bad_path", ".sha256 は取れません")
         if len(files) > FILES_MAX:
             raise CacheError("too_many_files", f"ファイルが多すぎます（{FILES_MAX} まで）")
         if mode == "gguf":
@@ -698,6 +846,22 @@ class Runner:
             _clean_rel(rel, "置き先")
         sizes = {p: int(table[p].get("size") or 0) for p in files}
         return {"files": files, "dests": dests, "sizes": sizes, "total": sum(sizes.values()), "mode": mode}
+
+    # ---- 置き先の確認（0.7.1）
+    def check_dests(self, plan: dict, eid: str, led: dict, alias_new: str) -> None:
+        """台帳に無い同名のファイル・フォルダ・リンクが置き先にあれば断る（上書きしない・台帳に勝手に載せない）。ロックの中で呼ぶ。"""
+        md = self.ctx.models_dir
+        owned = owned_rels(self.ctx)
+        for rel in plan["dests"].values():
+            cur = md
+            for part in rel.split("/")[:-1]:       # 途中が手で置かれたファイル・リンクなら、入れ物を作れない
+                cur = os.path.join(cur, part)
+                if os.path.lexists(cur) and (os.path.islink(cur) or not os.path.isdir(cur)):
+                    raise CacheError("exists_unmanaged", f"置き先の途中に手で置かれた同名の物があります（上書きしません）: {os.path.relpath(cur, md)}", 409)
+            if os.path.lexists(os.path.join(md, rel)) and rel not in owned:
+                raise CacheError("exists_unmanaged", f"置き先に手で置かれた同名の物があります（上書きしません）: {rel}。移すか消すか、名前を変えてから取ってください", 409)
+        if alias_new and alias_new in _config_models(self.ctx) and entry_alias(led.get(eid) or {}) != alias_new:
+            raise CacheError("alias_exists", f"設定の models に同じ名前（{alias_new}）が既にあります。上書きしません", 409)
 
     # ---- 絶対パスの検査（台帳 #33）
     def scan_baked(self, base: str, root: str, plan: dict) -> list[str]:
@@ -737,10 +901,10 @@ class Runner:
         """dest へ取る。戻りは sha256 を照合したか。途中の失敗は再接続で続きから（6 回まで）。"""
         part = dest + ".part"
         meta_path = part + ".json"
+        self._guard_dest(dest)
         os.makedirs(os.path.dirname(dest), mode=0o755, exist_ok=True)
         if os.path.isfile(dest) and os.path.getsize(dest) == size and (not sha or file_sha256(dest, self.check_stop) == sha):
-            self._advance(size)
-            return bool(sha)
+            return bool(sha)       # 取得済み。進み具合は run_item の have に入っているので、ここでは足さない（二重に数えて 100% を超えない）
         url = f"/files/{quote(root)}/{quote(rel)}"
         attempts = 0
         while True:
@@ -767,7 +931,7 @@ class Runner:
                     if have == size:
                         break
                     have = 0
-                    self._reset_part(part, meta_path)
+                    self._rollback(part, meta_path)
                     continue
                 if resp.status == 404:
                     raise CacheError("not_found", f"共有に {rel} がありません", 404)
@@ -779,12 +943,12 @@ class Runner:
                     continue
                 if resp.status == 200 and have:              # 続きではなく全体が来た（版が変わった・Range 非対応）→ 最初から
                     have = 0
-                    self._reset_part(part, meta_path)
+                    self._rollback(part, meta_path)
                 if resp.status == 206:
                     cr = resp.getheader("Content-Range") or ""
                     m = re.match(r"bytes (\d+)-\d+/(\d+)", cr)
                     if not m or int(m.group(1)) != have or int(m.group(2)) != size:
-                        self._reset_part(part, meta_path)
+                        self._rollback(part, meta_path)
                         continue
                 elif int(resp.getheader("Content-Length") or -1) not in (-1, size):
                     raise CacheError("size_changed", f"共有の {rel} の大きさが一覧と違います（取り直してください）", 409)
@@ -814,21 +978,37 @@ class Runner:
             finally:
                 conn.close()
         if os.path.getsize(part) != size:
-            self._reset_part(part, meta_path)
+            self._rollback(part, meta_path)
             raise CacheError("size_mismatch", f"{rel} の大きさが合いません（取り直してください）", 502)
         verified = False
         if sha:
             self.save_job(True, message=f"{os.path.basename(rel)} を照合中（sha256）")
             if file_sha256(part, self.check_stop) != sha:
-                self._reset_part(part, meta_path)
+                self._rollback(part, meta_path)
                 raise CacheError("sha256_mismatch", f"{rel} の sha256 が共有の値と違います。置き換えずに捨てました", 502)
             verified = True
+        self._guard_dest(dest)         # 取っている間に手で置かれた物を上書きしない
         os.replace(part, dest)
         try:
             os.unlink(meta_path)
         except OSError:
             pass
         return verified
+
+    def _guard_dest(self, dest: str) -> None:
+        """置き先に、この取得が置いたのでない物（手で置いたファイル・フォルダ・リンク）があれば断る。"""
+        if os.path.lexists(dest) and os.path.relpath(dest, self.ctx.models_dir) not in owned_rels(self.ctx):
+            raise CacheError("exists_unmanaged", f"置き先に手で置かれた同名の物があります（上書きしません）: {os.path.relpath(dest, self.ctx.models_dir)}", 409)
+
+    def _rollback(self, part: str, meta_path: str) -> None:
+        """.part を捨てる。数えていた分は進み具合から引く。"""
+        try:
+            n = os.path.getsize(part)
+        except OSError:
+            n = 0
+        self._reset_part(part, meta_path)
+        if n:
+            self._advance(-n)
 
     def _backoff(self, attempts: int) -> None:
         end = time.monotonic() + min(30, 2 ** attempts)
@@ -845,8 +1025,8 @@ class Runner:
                 pass
 
     def _advance(self, n: int) -> None:
-        done = self.job.get("bytes_done", 0) + n
         total = max(1, self.job.get("bytes_total", 0))
+        done = min(total, max(0, self.job.get("bytes_done", 0) + n))
         left = max(0, total - done)
         eta = round(left / self._speed) if self._speed > 0 else None
         self.save_job(bytes_done=done, speed_bps=int(self._speed), eta_s=eta)
@@ -866,7 +1046,13 @@ class Runner:
         if baked:
             raise CacheError("baked_paths", "作った機械の絶対パスが書き込まれているので取りません（別の機械では起動しません。台帳 #33）: " + " / ".join(baked[:3]), 422)
         first = plan["dests"][plan["files"][0]]
-        eid = first if plan["mode"] == "gguf" else f"{item['root']}/{item['dir'] or os.path.dirname(plan['files'][0])}".rstrip("/")
+        if plan["mode"] == "gguf":
+            eid = first
+        elif item.get("dir"):
+            eid = f"{item['root']}/{item['dir']}".rstrip("/")
+        else:                                     # ファイルを選んだ取得（.rad など）: 先頭の指定がその台帳の名前（Q6 と Q4 は別の件）
+            eid = f"{item['root']}/{item['paths'][0]}"
+        alias_new = alias_name(SHARD_RE.match(os.path.basename(plan["files"][0]))["stem"]) if plan["mode"] == "gguf" and len(plan["files"]) > 1 else ""
         have = 0
         for p in plan["files"]:
             d = os.path.join(ctx.models_dir, plan["dests"][p])
@@ -876,12 +1062,16 @@ class Runner:
                 have += min(os.path.getsize(d + ".part"), plan["sizes"][p])
         with locked(ctx):                                   # 置き場を作る（古い物を消す）。要るのは「これから取る分」
             led = ledger(ctx)
+            self.check_dests(plan, eid, led, alias_new)
             if eid in led and all(os.path.isfile(os.path.join(ctx.models_dir, f)) for f in led[eid]["files"]):
                 self.job["message"] = "すでに保存されています"
                 need = 0
             else:
                 need = max(0, plan["total"] - have)
                 make_room(ctx, need, protect=(eid,), peer=item.get("by", ""))
+            pend = read_json(ctx.p("pending.json"), {})            # 置き始める物を「これが置いた」と先に記録（落ちても手で置いた物と区別できる）
+            pend[item["id"]] = list(plan["dests"].values())
+            write_json(ctx.p("pending.json"), pend)
         self.save_job(True, message="取得中", bytes_done=have)
         verified_all = True
         for p in plan["files"]:
@@ -894,9 +1084,13 @@ class Runner:
         entry = {"name": os.path.basename(eid) if plan["mode"] == "gguf" else item["root"] + "/" + (item["dir"] or ""), "root": item["root"],
                  "src": item.get("dir") or ",".join(item.get("paths") or []), "files": [plan["dests"][p] for p in plan["files"]],
                  "size": plan["total"], "fetched_at": self.clock(), "verified": verified_all, "pinned": False, "mode": plan["mode"]}
+        if plan["mode"] == "tree" and not item.get("dir"):
+            entry["paths_mode"] = True
         alias = ""
         if plan["mode"] == "gguf" and len(plan["files"]) > 1:      # 分割の組は先頭を設定へ入れる（フォルダの中なので自動では見つからない）
             alias = register_alias(ctx, SHARD_RE.match(os.path.basename(plan["files"][0]))["stem"], plan["dests"][plan["files"][0]])
+            if alias:
+                entry["alias"] = alias
         elif plan["mode"] == "gguf":
             alias = os.path.basename(plan["files"][0])[:-5]
         with locked(ctx):
@@ -905,6 +1099,9 @@ class Runner:
             entry["pinned"] = bool(old.get("pinned"))
             led[eid] = entry
             write_json(ctx.p("ledger.json"), led)
+            pend = read_json(ctx.p("pending.json"), {})
+            if pend.pop(item["id"], None) is not None:
+                write_json(ctx.p("pending.json"), pend)
         mark_reload(ctx, item.get("load") or "")
         return {"id": eid, "alias": alias, "size": plan["total"], "verified": verified_all, "files": len(plan["files"])}
 
@@ -914,7 +1111,7 @@ def register_alias(ctx: Ctx, alias: str, rel: str) -> str:
     path = ctx.cfg.get("_config_path")
     if not path:
         return ""
-    alias = re.sub(r"[^A-Za-z0-9._-]", "-", alias)[:64]
+    alias = alias_name(alias)
     try:
         raw = {}
         if os.path.exists(path):
@@ -950,14 +1147,64 @@ def _history(ctx: Ctx, rec: dict) -> None:
     write_json(ctx.p("history.json"), h[-20:])
 
 
+IOPRIO_CLASS_IDLE = 3
+IOPRIO_WHO_PROCESS = 1
+IOPRIO_CLASS_SHIFT = 13
+_IOPRIO_SYSCALLS = {"x86_64": (251, 252), "aarch64": (30, 31), "arm64": (30, 31), "riscv64": (30, 31), "i386": (289, 290), "i686": (289, 290)}
+
+
+def set_io_idle() -> str:
+    """このプロセスの IO の優先度を idle にする（root は不要）。戻りは "idle"（ioprio_set で確かめた）・"ionice"（ionice の c3）・
+    "unavailable: 理由"（できなかった。nice だけで続ける）。標準ライブラリだけ（ctypes の syscall。ionice があればその次に使う）。"""
+    import platform
+    why = ""
+    nums = _IOPRIO_SYSCALLS.get(platform.machine().lower())
+    if nums and sys.platform.startswith("linux"):
+        try:
+            import ctypes
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.syscall.restype = ctypes.c_long
+            val = IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT
+            if libc.syscall(nums[0], IOPRIO_WHO_PROCESS, 0, val) == 0:
+                got = libc.syscall(nums[1], IOPRIO_WHO_PROCESS, 0)
+                if got >= 0 and got >> IOPRIO_CLASS_SHIFT == IOPRIO_CLASS_IDLE:
+                    return "idle"
+                why = "ioprio_set は通ったが読み戻して idle でない"
+            else:
+                why = f"ioprio_set が失敗（errno {ctypes.get_errno()}）"
+        except (OSError, AttributeError, ValueError) as exc:
+            why = f"ctypes が使えない（{exc.__class__.__name__}）"
+    else:
+        why = f"この環境（{platform.machine()}）の syscall 番号を持たない"
+    exe = shutil.which("ionice")
+    if exe:
+        import subprocess
+        try:
+            if subprocess.run([exe, "-c", "3", "-p", str(os.getpid())], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5).returncode == 0:
+                return "ionice"
+            why += "・ionice も失敗"
+        except (OSError, subprocess.SubprocessError):
+            why += "・ionice も失敗"
+    return "unavailable: " + why
+
+
+def lower_priority() -> dict:
+    """CPU は nice 19・IO は idle。できなかった物はそう記録する（job.json の priority・画面に出る）。"""
+    res = {"nice": None, "io": ""}
+    try:
+        res["nice"] = os.nice(19)
+    except OSError as exc:
+        res["nice"] = f"failed: {exc.__class__.__name__}"
+    res["io"] = set_io_idle()
+    return res
+
+
 def worker_main(cfg: dict, control_path: str | None = None, sleep=time.sleep) -> int:
     """順番待ちを先頭から取る。止められたら 75（芯が取ってよくなったら起こし直す）。順番待ちが空なら 0。"""
     ctx = Ctx(cfg)
-    try:                       # ゲーム・配信の邪魔をしない: CPU と IO の優先度を最低に（失敗しても続ける）
-        os.nice(19)
-    except OSError:
-        pass
+    prio = lower_priority()    # ゲーム・配信の邪魔をしない: CPU と IO の優先度を最低に（失敗しても続ける。結果は画面に出す）
     run = Runner(ctx, control_path, sleep=sleep)
+    run.prio = prio
     while True:
         q = read_json(ctx.p("queue.json"), [])
         if not q:
