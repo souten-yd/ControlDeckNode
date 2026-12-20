@@ -34,7 +34,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gamedetect  # noqa: E402
 
-__version__ = "0.6.0"  # 版の置き場はここ 1 か所（packaging/package.py と Release のタグ v<版> がこれを読む）
+__version__ = "0.7.0"  # 版の置き場はここ 1 か所（packaging/package.py と Release のタグ v<版> がこれを読む）
 def _installed_version() -> str:
     """版のフォルダの VERSION（パッケージが書く。開発用の版 <版>-dev.<時刻> もここ）。無ければ __version__。"""
     try:
@@ -130,6 +130,9 @@ DEFAULTS: dict = {
     "strata": {"port_arg": "--port"},            # 口を渡す引数の名前（実機で確かめて直す）。代理が port_arg と ${PORT} を足す
     # radiance（podman のコンテナ）。models の項目に "runtime": "radiance" を書く（CONTRACT.md 2.2 節）。podman は空なら PATH から探す（絶対パスで指定も可）
     "radiance": {"podman": ""},
+    # モデルの取得と保存（0.7.0〜・modelcache.py）。model-share の住所は ControlDeck が /control/cache/settings で送る（画面でも変えられる）。
+    # ここは既定。実行中に変えた値は state_dir/modelcache/settings.json（CONTRACT.md 2.3 節）。
+    "modelcache": {},
     "models_dir": "~/controldeck-node/models",   # *.gguf は全部「置いてあるモデル」（別名はファイル名）
     # 別名 → llama.cpp: {"file", "ctx", "parallel", "ngl", "extra_args"}（上書き）／ strata: {"runtime": "strata", "exe", "args", "env", "cwd"?, "port_arg"?}
     # ／ radiance: {"runtime": "radiance", "image"（@sha256: 必須）, "model_dir", "config", "port", "name"?, "slots"?, "network"?}
@@ -673,6 +676,22 @@ def available_models(cfg: dict) -> dict[str, dict]:
     return out
 
 
+INFER_ROLES = ("embedding", "reranker", "asr", "tts")
+
+
+def model_infer_role(m: dict) -> str:
+    """埋め込み・reranker・音声認識・音声合成の役（設定の role。llama.cpp は extra_args の --embedding・--reranking からも）。チャットの一覧には出さない。"""
+    r = str(m.get("role") or "")
+    if r in INFER_ROLES:
+        return r
+    args = [str(a) for a in (m.get("extra_args") or [])]
+    if any(a in ("--embedding", "--embeddings") for a in args):
+        return "embedding"
+    if any(a in ("--reranking", "--rerank") for a in args):
+        return "reranker"
+    return ""
+
+
 def swap_yaml(cfg: dict) -> str:
     """llama-swap の設定（models の cmd は ${PORT} を llama-swap が割り当てる）。ttl で使われないモデルを外す（VRAM と RAM を返す）。
     strata は cmd に exe・args・port_arg ${PORT} を空白区切りで並べる（値は strata_spec が安全な物だけ通すので引用なし・shell なし）。環境変数は model の env（NAME=VALUE の並び）、
@@ -835,7 +854,7 @@ class PairState:
 ROLES = ("primary", "controller", "user")
 CLIENTS_MAX = 16
 # 役割ごとに許す口（/control/* の遠隔操作は役割で分ける）。user は推論と状態の確認だけ・controller は加えて診断と出来事の読み・primary は全部
-ROLE_OPEN = {"user": ("/health", "/status"), "controller": ("/health", "/status", "/diag", "/control/events")}
+ROLE_OPEN = {"user": ("/health", "/status"), "controller": ("/health", "/status", "/diag", "/control/events", "/control/cache", "/control/cache/remote")}
 
 
 def role_allows(role: str, method: str, path: str) -> bool:
@@ -1133,6 +1152,15 @@ class Supervisor:
         self._stopper: threading.Thread | None = None
         self._detect_mono = 0.0
         self.last_yield: dict | None = None         # 最後の明け渡し（/diag）: 検出→子の終了の秒・TERM/KILL の時刻
+        # モデルの取得（modelcache.py の作業を起こす・止める。芯が持つのは判定と control ファイルの書き出しだけ）
+        self.fetch_proc = None
+        self.fetch_retry_at = 0.0
+        self._fetch_ctl: tuple[float, str] = (0.0, "")
+        self._small: dict[str, tuple[tuple, object]] = {}
+        self._usage_sig: tuple = ()
+        self._usage_at = 0.0
+        self.load_after: str = ""
+        self.reload_wanted = False
 
     # ---- 手動の使わない
     @property
@@ -1682,12 +1710,164 @@ class Supervisor:
                 except OSError:
                     pass
             self.detached = [p for p in self.detached if p.poll() is None]
+        try:
+            self._fetch_tick(now)
+        except Exception as exc:  # noqa: BLE001 - 取得の不具合で推論の見張りを止めない
+            emit(self.cfg, "fetch_tick_error", error=exc.__class__.__name__) if self._ticks % 30 == 0 else None
         if self.pending_power and self.proc is None:
             action, self.pending_power = self.pending_power, None
             self.detached.append(start_op_process(self.cfg, "power", {"action": action}, detached=True))
         self.tick_beat = time.monotonic()
         if not self.lkg_marked and time.monotonic() - self.boot_mono >= self.cfg["lkg_after_s"]:
             self.lkg_marked = mark_lkg(self.cfg)
+
+    # ---- モデルの取得（0.7.0・CONTRACT.md 2.3 節）。作業は agentops の fetch_worker（別プロセス・nice 19）。ここは小さな判定だけ
+    def _small_json(self, path: str, default):
+        """小さな JSON を mtime が変わったときだけ読み直す（2 秒ごとの tick で毎回開かない）。"""
+        try:
+            st = os.stat(path)
+        except OSError:
+            self._small.pop(path, None)
+            return default
+        key = (st.st_mtime_ns, st.st_size)
+        hit = self._small.get(path)
+        if hit and hit[0] == key:
+            return hit[1]
+        try:
+            with open(path, encoding="utf-8") as f:
+                val = json.load(f)
+        except (OSError, ValueError):
+            val = default
+        self._small[path] = (key, val)
+        return val
+
+    def fetch_dir(self, *parts: str) -> str:
+        return os.path.join(self.state_dir, "modelcache", *parts)
+
+    def fetch_control_path(self) -> str:
+        return os.path.join(os.path.dirname(ctl_path(self.cfg)), "fetch-control.json")
+
+    def fetch_status(self) -> dict | None:
+        """/status の fetch（ControlDeck が「取得中」を見せる）。順番待ちも作業も無ければ None。"""
+        q = self._small_json(self.fetch_dir("queue.json"), [])
+        job = self._small_json(self.fetch_dir("job.json"), {})
+        running = self.fetch_proc is not None and self.fetch_proc.poll() is None
+        if not q and not running:
+            return None
+        return {"queued": len(q), "running": running, "state": job.get("state"), "target": job.get("target"), "bytes_done": job.get("bytes_done"),
+                "bytes_total": job.get("bytes_total"), "speed_bps": job.get("speed_bps"), "eta_s": job.get("eta_s"),
+                "paused_reason": job.get("paused_reason") if not running else None, "message": job.get("message")}
+
+    def _fetch_allow(self) -> tuple[bool, str, float]:
+        """いま取ってよいか（可否・止める理由・帯域の上限 bytes/s。0 は無制限）。ゲーム・配信・電源・手動の「使わない」では止める
+        （設定 fetch_while_gaming が真ならゲーム・配信中も gaming_limit_mbps に絞って取る）。"""
+        st = {**(self.cfg.get("modelcache") or {}), **self._small_json(self.fetch_dir("settings.json"), {})}
+        reason = None
+        if self.game is not None:
+            reason = "streaming" if self.game.source == "steamshine" else "gaming"
+        elif self.power_until > self.clock():
+            reason = "power"
+        elif self.manual_disabled():
+            reason = "manual"
+        if reason is None:
+            return True, "", float(st.get("limit_mbps") or 0) * 125000.0
+        if reason in ("gaming", "streaming") and st.get("fetch_while_gaming"):
+            lim = float(st.get("gaming_limit_mbps", 8) or 8) * 125000.0
+            return True, reason, lim
+        return False, reason, 0.0
+
+    def _fetch_tick(self, now: float) -> None:
+        if self.cd:
+            return
+        self._usage_tick(now)
+        reload = self.fetch_dir("reload.json")
+        if os.path.exists(reload):                     # 取った・消したモデルがある: 設定を読み直し、空いたときに llama-swap へ反映
+            try:
+                with open(reload, encoding="utf-8") as f:
+                    data = json.load(f)
+            except (OSError, ValueError):
+                data = {}
+            try:
+                os.unlink(reload)
+            except OSError:
+                pass
+            try:
+                self.cfg["models"] = load_config(self.cfg["_config_path"])["models"]
+            except (OSError, ValueError, KeyError):
+                pass
+            self.reload_wanted = True
+            if data.get("load"):
+                self.load_after = str(data["load"])
+        if self.reload_wanted and self.proc is not None and not self.inflight.count() and not self.restart_swap:
+            self.reload_wanted = False
+            self.restart_swap = True                   # 新しいモデルを llama-swap の設定へ入れる（走っている依頼が無いときだけ）
+        if self.load_after and self.server_state == "running" and not self.restart_swap and not self._preloading and not self.busy()[0]:
+            alias, self.load_after = self.load_after, ""
+            if alias in available_models(self.cfg):
+                self._preloading = True
+                threading.Thread(target=self._preload, args=(alias,), daemon=True).start()
+        q = self._small_json(self.fetch_dir("queue.json"), [])
+        running = self.fetch_proc is not None and self.fetch_proc.poll() is None
+        if self.fetch_proc is not None and not running:
+            code = self.fetch_proc.returncode
+            self.fetch_proc = None
+            if code not in (0, 75):
+                self.fetch_retry_at = now + 30
+        if not q and not running:
+            return
+        allow, reason, limit = self._fetch_allow()
+        sig = (allow, reason, limit)
+        if sig != self._fetch_ctl[1:] or now - self._fetch_ctl[0] >= 15:
+            self._fetch_ctl = (now, ) + sig  # type: ignore[assignment]
+            try:
+                p = self.fetch_control_path()
+                os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
+                tmp = p + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump({"at": now, "allow": allow, "reason": reason, "limit_bps": limit}, f)
+                os.replace(tmp, p)
+            except OSError:
+                pass
+        if q and allow and not running and now >= self.fetch_retry_at:
+            if self.fetch_proc is None:
+                self.fetch_proc = start_op_process(self.cfg, "fetch_worker", {"control": self.fetch_control_path()}, detached=True)
+                emit(self.cfg, "model_fetch_start", queued=len(q))
+
+    def _usage_tick(self, now: float) -> None:
+        """読み込み中のモデル（ファイルの相対パス）と最後に使った時刻を usage.json へ（取ったモデルを古い順に消す判断に使う）。"""
+        sig = tuple(self.loaded)
+        if sig == self._usage_sig and not (sig and now - self._usage_at >= 300):
+            return
+        self._usage_sig, self._usage_at = sig, now
+        md = os.path.realpath(os.path.expanduser(self.cfg["models_dir"]))
+        loaded: list[str] = []
+        if sig:
+            avail = available_models(self.cfg)
+            for a in sig:
+                m = avail.get(a)
+                if not m:
+                    continue
+                f = (m.get("radiance") or {}).get("model_dir") or m["file"]
+                r = os.path.realpath(os.path.expanduser(str(f)))
+                if r.startswith(md + os.sep):
+                    loaded.append(os.path.relpath(r, md))
+        path = self.fetch_dir("usage.json")
+        cur = self._small_json(path, {})
+        used = dict(cur.get("used") or {})
+        for r in loaded:
+            used[r] = now
+        if len(used) > 300:
+            used = dict(sorted(used.items(), key=lambda kv: kv[1])[-300:])
+        if loaded == (cur.get("loaded") or []) and not loaded:
+            return
+        try:
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"loaded": loaded, "used": used, "at": now}, f)
+            os.replace(tmp, path)
+        except OSError:
+            pass
 
     def _preload(self, model: str) -> None:
         if self.cd:
@@ -1760,6 +1940,7 @@ class Supervisor:
             "switch_cost": {"seconds": sw["switch_cost_seconds"], "hold_seconds": sw["hold_seconds"],
                             "hold_until": hold_until if hold_until and hold_until > now else None},
             "inflight": self.inflight.count(),
+            "fetch": self.fetch_status(),
             "ops": ops_enabled(self.cfg),
             "time": now,
         }
@@ -2586,10 +2767,14 @@ class AgentServer:
                 return self._refuse(c, "logs", "この機械では遠隔のログを切っています")
             q = dict(part.partition("=")[::2] for part in c.query.split("&") if part)
             return self._start_op(c, "logs", {"source": q.get("source", "agent"), "lines": q.get("lines", "200")})
+        if p == "/control/cache" or p.startswith("/control/cache/"):
+            return self._cache(c)
         if p.startswith("/control/models"):
             return self._models(c)
         if p == "/v1/models" and m == "GET":
-            return self._list_models_cd(c) if sup.cd else self._list_models(c)
+            if sup.cd:
+                return self._proxy(c) if "kind=infer" in c.query.split("&") else self._list_models_cd(c)
+            return self._list_models(c)
         if p.startswith("/v1/") or p == "/v1":
             return self._proxy(c)
         if p.startswith("/control/"):
@@ -2661,6 +2846,23 @@ class AgentServer:
         self._start_op(c, "update", {"package": path, "manifest_b64": h.get("x-manifest", ""), "sig_b64": h.get("x-signature", ""),
                                      "dev": h.get("x-dev") == "1", "allow_bad": h.get("x-allow-bad") == "1",
                                      "busy": self.sup.busy()[1] or "", "inflight": self.sup.inflight.count()})
+
+    CACHE_OPS = {("state", "GET"): "cache_state", ("remote", "GET"): "cache_remote", ("settings", "POST"): "cache_settings",
+                 ("pin", "POST"): "cache_pin", ("fetch", "POST"): "cache_fetch", ("cancel", "POST"): "cache_cancel",
+                 ("remove", "POST"): "cache_remove"}
+
+    def _cache(self, c: Conn) -> None:
+        """モデルの取得と保存（CONTRACT.md 2.3 節）。読みは controller 以上・書きは primary だけ（role_allows）。"""
+        if not self.cfg["remote_ops"].get("models"):
+            return self._refuse(c, "cache", "この機械では遠隔のモデルの管理を切っています")
+        sub = c.path[len("/control/cache"):].strip("/") or "state"
+        op = self.CACHE_OPS.get((sub, c.method))
+        if op is None:
+            audit(self.cfg, c.path, "denied", c.peer, client_id=c.cid, reason="unknown_op")
+            return self._respond(c, 404, {"error": {"message": "not found", "type": "not_found"}})
+        if self.sup.cd:
+            return self._refuse(c, op, "この機械は ControlDeck のゲートウェイへ中継する形なので、モデルの取得・保存はありません", 409, "unsupported")
+        self._start_op(c, op, {"args": self._json_body(c)})
 
     def _models(self, c: Conn) -> None:
         if not self.cfg["remote_ops"].get("models"):
@@ -2734,8 +2936,14 @@ class AgentServer:
         if self.sup.busy()[0]:
             return self._busy_503(c)
         loaded = set(self.sup.loaded)
+        avail = available_models(self.cfg)
+        if "kind=infer" in c.query.split("&"):     # 埋め込み・reranker・音声の役の申告（ControlDeck の nodes._probe_infer が読む）
+            infer = [{"id": a, "object": "model", "owned_by": self.cfg["node_id"], "role": model_infer_role(m), "dim": int(m.get("dim") or 0)}
+                     for a, m in avail.items() if model_infer_role(m)]
+            return self._respond(c, 200, {"object": "list", "data": infer})
         data = [{"id": a, "object": "model", "owned_by": self.cfg["node_id"], "loaded": a in loaded,
-                 "ctx": m["ctx"], "parallel": m["parallel"], "slots": m["parallel"], "runtime": m["runtime"]} for a, m in available_models(self.cfg).items()]
+                 "ctx": m["ctx"], "parallel": m["parallel"], "slots": m["parallel"], "runtime": m["runtime"]} for a, m in avail.items()
+                if not model_infer_role(m)]
         self._respond(c, 200, {"object": "list", "data": data})
 
     # ---- 必要時起動の操作

@@ -109,7 +109,7 @@ class PackageBuildTests(PkgBase):
             names = sorted(m.name for m in tf.getmembers() if m.isfile())
         top = f"controldeck-node-agent-{a['version']}"
         self.assertEqual(names, sorted(f"{top}/{n}" for n in EXPECTED_FILES))
-        self.assertEqual(sorted(pkg.INCLUDE), sorted(["nodeagent.py", "gamedetect.py", "agentops.py", "webui.py", "guard.sh", "install.sh", "README.md", "CONTRACT.md"]))
+        self.assertEqual(sorted(pkg.INCLUDE), sorted(["nodeagent.py", "gamedetect.py", "agentops.py", "modelcache.py", "webui.py", "guard.sh", "install.sh", "README.md", "CONTRACT.md"]))
         self.assertFalse(any("test" in n.split("/")[-1] or "packaging" in n or "__pycache__" in n for n in names))
         self.assertEqual(a["tar"].read_bytes(), b["tar"].read_bytes())
 

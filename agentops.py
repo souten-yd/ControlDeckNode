@@ -20,6 +20,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import modelcache  # noqa: E402
 import nodeagent  # noqa: E402
 
 APP = os.path.expanduser("~/controldeck-node")
@@ -711,8 +712,89 @@ def op_models_remove(req: dict) -> dict:
     return out(200, {"ok": True, "model": alias, "deleted_file": removed_file}, reload_models=True)
 
 
+# ---------------------------------------------------------------- モデルの取得と保存（modelcache.py・CONTRACT.md 2.3 節）
+def _mc(req: dict):
+    cfg = nodeagent.load_config(req["config"])
+    modelcache.HOOKS["emit"] = lambda kind, **d: nodeagent.emit(cfg, kind, **d)
+    modelcache.HOOKS["audit"] = lambda op, result, peer="", **d: nodeagent.audit(cfg, op, result, peer, **d)
+    return cfg, modelcache.Ctx(cfg)
+
+
+def _cache_op(fn):
+    def wrapped(req: dict) -> dict:
+        try:
+            return fn(req)
+        except modelcache.CacheError as e:
+            return err(e.status, e.message, "refused", e.code)
+    return wrapped
+
+
+@_cache_op
+def op_cache_state(req: dict) -> dict:
+    cfg, ctx = _mc(req)
+    return out(200, modelcache.state(ctx))
+
+
+@_cache_op
+def op_cache_remote(req: dict) -> dict:
+    cfg, ctx = _mc(req)
+    base = modelcache.settings(ctx)["share_url"]
+    if not base:
+        return err(409, "model-share の住所がありません", "refused", "no_share_url")
+    return out(200, {"share_url": base, "units": modelcache.units(modelcache.fetch_listing(base))})
+
+
+@_cache_op
+def op_cache_settings(req: dict) -> dict:
+    cfg, ctx = _mc(req)
+    new = modelcache.save_settings(ctx, req.get("args") or {})
+    nodeagent.audit(cfg, "cache_settings", "ok", req.get("peer", ""), keys=sorted((req.get("args") or {}).keys()))
+    warn = ""
+    try:
+        modelcache.enforce(ctx, req.get("peer", ""))
+    except modelcache.CacheError as e:
+        warn = e.message
+    return out(200, {"settings": new, "warning": warn})
+
+
+@_cache_op
+def op_cache_pin(req: dict) -> dict:
+    cfg, ctx = _mc(req)
+    a = req.get("args") or {}
+    modelcache.set_pin(ctx, str(a.get("id") or ""), bool(a.get("pinned", True)))
+    return out(200, {"ok": True})
+
+
+@_cache_op
+def op_cache_fetch(req: dict) -> dict:
+    cfg, ctx = _mc(req)
+    item = modelcache.enqueue(ctx, req.get("args") or {}, req.get("peer", ""))
+    return out(202, {"accepted": True, "item": item})
+
+
+@_cache_op
+def op_cache_cancel(req: dict) -> dict:
+    cfg, ctx = _mc(req)
+    return out(200, {"cancelled": modelcache.cancel(ctx, str((req.get("args") or {}).get("item_id") or ""))})
+
+
+@_cache_op
+def op_cache_remove(req: dict) -> dict:
+    cfg, ctx = _mc(req)
+    freed = modelcache.remove_item(ctx, str((req.get("args") or {}).get("id") or ""), req.get("peer", ""))
+    return out(200, {"ok": True, "freed_bytes": freed})
+
+
+def op_fetch_worker(req: dict) -> dict:
+    cfg, ctx = _mc(req)
+    code = modelcache.worker_main(cfg, req.get("control"))
+    return out(200, {"exit": code})
+
+
 OPS = {"netinfo": op_netinfo, "update": op_update, "rollback": op_rollback, "power": op_power, "logs": op_logs, "diag": op_diag,
-       "models_list": op_models_list, "models_add": op_models_add, "models_remove": op_models_remove}
+       "models_list": op_models_list, "models_add": op_models_add, "models_remove": op_models_remove,
+       "cache_state": op_cache_state, "cache_remote": op_cache_remote, "cache_settings": op_cache_settings, "cache_pin": op_cache_pin,
+       "cache_fetch": op_cache_fetch, "cache_cancel": op_cache_cancel, "cache_remove": op_cache_remove, "fetch_worker": op_fetch_worker}
 
 
 def main(argv: list[str] | None = None) -> int:

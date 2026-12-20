@@ -134,6 +134,7 @@ ControlDeck は busy のノードへ振らず、開始前の 503（`X-Node-Busy`
 | `lkg`（`lkg`） | 最後に正常だった版の印を付けた | 掲示板 |
 | `power`（`action`・`force`）・`power_failed`（`action`・`detail`） | 電源の操作を受けた・断られた（polkit・Steam の抑止など） | 掲示板。failed は通知 |
 | `model_added`・`model_removed`（`model`） | モデルの登録・消去 | 掲示板 |
+| `model_fetch_start`（`queued`）・`model_fetched`（`model`・`size_mb`・`verified`）・`model_fetch_paused`（`reason`）・`model_fetch_failed`（`code`・`root`）・`model_evicted`（`model`・`reason`・`freed_mb`） | 共有からの取得の始まり・完了・一時停止（ゲーム中など）・失敗・容量の上限による消去（2.3 節） | 掲示板 |
 
 通知の種類は ControlDeck の `node_alert`（管理者・同じ種類は 10 分に 1 回）。掲示板へは ControlDeck が代わりに `kind=machine` の状態の札として書く（`node_board.py`。本文は事象の名前・ノードの名前と id・版・短い理由の符号だけ。代理は板の鍵を持たない）。
 
@@ -176,6 +177,31 @@ ControlDeck は busy のノードへ振らず、開始前の 503（`X-Node-Busy`
 代理は**いま入っている版の install.sh に固定した公開鍵**（`PUBLIC_KEY_B64`）で確かめる（送られてきた鍵は使わない）。
 開発用（署名なし）は、版に `dev` を含み、代理の設定 `remote_ops.allow_dev_unsigned: true` の機械だけ（既定は切）。
 
+### 2.3 モデルの取得と保存（0.7.0〜。`modelcache.py`）
+推論 PC の model-share（読み取りだけ・認証なし・LAN と Tailscale だけ・`GET /models.json`・`/files/<根>/<相対>`〔Range・ETag・If-Range〕・`/sha256/<根>/<相対>`）から、必要なモデルを代理が**自分で取りに行き**、容量の上限の中で保っておく。手作業の写し（rsync）をなくすための道。
+- **住所**: model-share の住所（`http(s)://ホスト:口`。資格情報・経路・公開の IP は不可）は、ControlDeck が `POST /control/cache/settings` で送る（ペアのあと・設定の保存のとき）。手元の Web 画面でも見られ・変えられる。代理が持つのは**この読み取りだけの住所**で、ゲートウェイの住所・鍵は今までどおり持たない（7 節）。
+- **置き先**: すべて models_dir の中だけ。GGUF 1 つは models_dir 直下（別名＝ファイル名で自動で見つかる）、分割した GGUF の組は `<組の名前>/` の下へ入れ設定の `models` へ先頭を登録、フォルダは `<根>/<相対>` の木のまま。`.part` に書き、大きさと sha256（共有に計算済みがあるとき）を照らしてから置き換える。照らせないときは台帳に `verified: false`。
+- **再開**: `.part` と `.part.json`（ETag・大きさ）から Range・If-Range で続きから。版が変わっていれば最初から。切れたら 6 回まで再接続。
+- **ゲーム・配信中**: 既定は取らない（作業が自分で止まる。`.part` は残る）。設定 `fetch_while_gaming` が真なら `gaming_limit_mbps` に絞って続ける。電源の操作中・手動の「使わない」でも止める。作業は nice 19 の別のプロセス（`agentops.py fetch_worker`）で、芯の control ファイル（`$XDG_RUNTIME_DIR/controldeck-node/fetch-control.json`・60 秒より古ければ止まる）を見る。
+- **容量**: `max_gb`（0 は自動 = 空きと保存中の合計の 50%・ディスクの空きに `reserve_gb`〔既定 30〕を残す）。超えるときは、固定でなく・読み込み中でなく・最近 10 分使っていない共有由来のものを、最後に使った（無ければ取った）古い順に消す（`auto_evict`）。消しても足りなければ何も消さず `too_big`。手で置いたモデルは消さない。ディスクの空きが 2 GB を下回る取得はしない。
+- **絶対パス（台帳 #33）**: 取る前に、小さな設定ファイル・フォルダの GGUF の先頭 8 MiB を読み、作った機械の絶対パス（`/data…tb`・`/home`・`/mnt` など）が入っていれば `baked_paths` で断る（直さない）。
+- **使用の記録**: 芯が読み込み中のモデルを `modelcache/usage.json` に書く（相対パスと最後に使った時刻）。台帳は `modelcache/ledger.json`。
+- **読み込み**: 取れたら `modelcache/reload.json` の印を芯が見て、走っている依頼が無いときに llama-swap の設定を読み直し、依頼に `load` があればそのモデルを読み込む。
+
+| 道 | 本文 | 応答 | 断り（`error.code`） |
+|---|---|---|---|
+| `GET /control/cache`（controller 以上） | — | 200 `{"settings","limit_bytes","limit_source","managed_bytes","disk","items":[{"id","name","size","origin":"share"\|"manual","pinned","fetched_at","last_used_at","loaded","verified","files","source"}],"queue","job","history"}` | — |
+| `GET /control/cache/remote`（controller 以上） | — | 200 `{"share_url","units":[{"kind":"gguf"\|"folder","root","model","label","size","paths"\|"dir","files"}]}`（代理から見た共有の一覧） | 409 `no_share_url`・502 `share_unreachable` |
+| `POST /control/cache/settings`（primary） | `{"share_url"?,"max_gb"?,"reserve_gb"?,"auto_evict"?,"fetch_while_gaming"?,"gaming_limit_mbps"?,"limit_mbps"?}` | 200 `{"settings","warning"}`（上限を下げたときは古い物を消す） | 400 `bad_share_url`・`bad_value` |
+| `POST /control/cache/fetch`（primary） | `{"root","paths":[..]\|"dir":"..","load"?}` | 202 `{"accepted":true,"item"}`（順番待ちへ。8 件まで） | 400 `bad_path`・`bad_root`・`bad_request`・409 `no_share_url`・429 `queue_full` |
+| `POST /control/cache/cancel`（primary） | `{"item_id"?}`（空は全部） | 200 `{"cancelled"}` | — |
+| `POST /control/cache/pin`（primary） | `{"id","pinned"}` | 200 | 404 `not_found` |
+| `POST /control/cache/remove`（primary） | `{"id"}` | 200 `{"freed_bytes"}` | 404 `not_found`・409 `loaded` |
+`/status` に `fetch`（順番待ちも作業も無ければ null。あれば `{"queued","running","state","target","bytes_done","bytes_total","speed_bps","eta_s","paused_reason","message"}`）。`upstream.mode=controldeck` の機械は 409 `unsupported`。取得の失敗の `job.error.code`: `share_unreachable`・`not_found`・`size_mismatch`・`size_changed`・`sha256_mismatch`・`baked_paths`・`over_limit`・`too_big`・`bad_path`。
+
+### 役の申告（`GET /v1/models?kind=infer`。0.7.0〜）
+埋め込み・reranker・音声認識・音声合成の役を持つモデルだけ `{"object":"list","data":[{"id","object":"model","owned_by","role":"embedding"|"reranker"|"asr"|"tts","dim":0}]}` で答える（設定の `models` の `role`・`dim`。llama.cpp は `extra_args` の `--embedding`・`--reranking` からも決まる）。役のあるモデルは通常の一覧（チャット用）には出さない。`upstream.mode=controldeck` はゲートウェイの答えをそのまま中継する。
+
 ## 5. 診断（`GET /diag`。`schema: "controldeck-node-diag/1"`）
 `version`・`current`・`previous`・`lkg`（最後に正常だった版）・`bad_versions`（ループで戻した版）・
 `restarts`（`starts_24h`・`crashes_24h`・`recent`・`child`〔子の起こし直しの時刻と理由〕・`child_paused_until`）・`child`（`/status` の server）・
@@ -199,5 +225,5 @@ ControlDeck は busy のノードへ振らず、開始前の 503（`X-Node-Busy`
 
 ## 7. 変えない約束
 - 代理は標準ライブラリだけ（SteamOS の python3）。root で動かさない。OS の領域（/usr・/etc）を書き換えない。入れる先は $HOME の下だけ。
-- 代理はメインサーバーの宛先・鍵・掲示板の鍵を持たない（向きは ControlDeck → 代理だけ）。
+- 代理はメインサーバーの宛先・鍵・掲示板の鍵を持たない（向きは ControlDeck → 代理だけ）。**例外（0.7.0〜）**: model-share の住所（読み取りだけ・認証なし・家の中の LAN・Tailscale だけ）は持つ。モデルの重みだけを取りに行くため（2.3 節）。ゲートウェイの住所と鍵は持たない。
 - 守る資料の扱い（trust=home_lan）は ControlDeck の判定（`nodes.effective_trust`）が決める。代理は資料の区分を知らない。
