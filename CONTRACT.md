@@ -177,6 +177,8 @@ ControlDeck は busy のノードへ振らず、開始前の 503（`X-Node-Busy`
 代理は**いま入っている版の install.sh に固定した公開鍵**（`PUBLIC_KEY_B64`）で確かめる（送られてきた鍵は使わない）。
 開発用（署名なし）は、版に `dev` を含み、代理の設定 `remote_ops.allow_dev_unsigned: true` の機械だけ（既定は切）。
 
+**llama-swap の concurrencyLimit（0.7.2〜）**: 代理が作る llama-swap の設定は、各モデルに `concurrencyLimit` を明示する。値は slots（radiance の `slots`・llama.cpp の `parallel`）× `swap.concurrency_factor`（既定 2）で、`swap.concurrency_min`（既定 10）より下げない（slots が分からない strata は 10）。未指定だと llama-swap v284 はモデルごとに 10 で、超えた分を 429（concurrency limit reached）にする（2026-12-20 に TaleForge の並列 8 で 258 回）。明示すると超えた分は 429 でなく推論器の中で順番待ちになる。API の形は変わらない。
+
 ### 2.3 モデルの取得と保存（0.7.0〜。`modelcache.py`）
 推論 PC の model-share（読み取りだけ・認証なし・LAN と Tailscale だけ・`GET /models.json`・`/files/<根>/<相対>`〔Range・ETag・If-Range〕・`/sha256/<根>/<相対>`）から、必要なモデルを代理が**自分で取りに行き**、容量の上限の中で保っておく。手作業の写し（rsync）をなくすための道。
 - **住所**: model-share の住所（`http(s)://ホスト:口`。資格情報・経路・公開の IP は不可）は、ControlDeck が `POST /control/cache/settings` で送る（ペアのあと・設定の保存のとき）。手元の Web 画面でも見られ・変えられる。代理が持つのは**この読み取りだけの住所**で、ゲートウェイの住所・鍵は今までどおり持たない（7 節）。
