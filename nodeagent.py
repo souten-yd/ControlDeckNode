@@ -34,7 +34,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gamedetect  # noqa: E402
 
-__version__ = "0.5.1"  # 版の置き場はここ 1 か所（packaging/package.py と Release のタグ v<版> がこれを読む）
+__version__ = "0.6.0"  # 版の置き場はここ 1 か所（packaging/package.py と Release のタグ v<版> がこれを読む）
 def _installed_version() -> str:
     """版のフォルダの VERSION（パッケージが書く。開発用の版 <版>-dev.<時刻> もここ）。無ければ __version__。"""
     try:
@@ -128,8 +128,11 @@ DEFAULTS: dict = {
               "extra_args": []},
     # strata（llama.cpp 以外のランタイム）。models の項目に "runtime": "strata" を書くと llama-swap の cmd を strata の形で作る（CONTRACT.md 2.2 節）
     "strata": {"port_arg": "--port"},            # 口を渡す引数の名前（実機で確かめて直す）。代理が port_arg と ${PORT} を足す
+    # radiance（podman のコンテナ）。models の項目に "runtime": "radiance" を書く（CONTRACT.md 2.2 節）。podman は空なら PATH から探す（絶対パスで指定も可）
+    "radiance": {"podman": ""},
     "models_dir": "~/controldeck-node/models",   # *.gguf は全部「置いてあるモデル」（別名はファイル名）
     # 別名 → llama.cpp: {"file", "ctx", "parallel", "ngl", "extra_args"}（上書き）／ strata: {"runtime": "strata", "exe", "args", "env", "cwd"?, "port_arg"?}
+    # ／ radiance: {"runtime": "radiance", "image"（@sha256: 必須）, "model_dir", "config", "port", "name"?, "slots"?, "network"?}
     "models": {},
 }
 
@@ -280,7 +283,7 @@ def validate_config(cfg: dict) -> list[str]:
     return problems
 
 
-RUNTIMES = ("llama.cpp", "strata")
+RUNTIMES = ("llama.cpp", "strata", "radiance")
 STRATA_ENV_RE = re.compile(r"^(STRATA|HIP|ROCR|HSA|ROCM|AMD|MIOPEN|GPU)_[A-Z0-9_]*$")     # strata に渡してよい環境変数の名前（ほかは断る）
 _UNSAFE_RE = re.compile(r"[\x00-\x20\x7f\"'`\\$]")        # 空白・改行・制御文字・引用符・バッククォート・バックスラッシュ・$（llama-swap の ${} 展開）
 
@@ -458,6 +461,182 @@ def strata_models(cfg: dict) -> dict[str, dict]:
     return out
 
 
+# ---------------------------------------------------------------- radiance（podman のコンテナ。0.6.0）
+RADIANCE_PREFIX = "cdnode-radiance-"
+RADIANCE_LABEL = "io.controldeck.node=1"                 # 代理が起こしたコンテナの印（前回の残りの片付けはこの印と名前の接頭辞の両方が合う物だけ）
+_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:-]{0,200}@sha256:[0-9a-f]{64}$")
+_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
+_IMAGE_OK: dict[str, bool] = {}                           # 像が手元にあるか（tick の確認が更新。available_models は読むだけ・podman を起こさない）
+
+
+def podman_bin(cfg: dict) -> str:
+    """podman の実行ファイル。設定 radiance.podman（絶対パス）か PATH。無ければ空。"""
+    p = os.path.expanduser(str(cfg.get("radiance", {}).get("podman") or ""))
+    if p:
+        return p if os.path.isabs(p) and os.access(p, os.X_OK) else ""
+    return _which("podman")
+
+
+def _podman(cfg: dict, args: list[str], timeout: float = 10.0) -> int:
+    """podman を配列の引数で実行（shell なし）。終了コード。起こせない・時間切れは -1。"""
+    import subprocess
+
+    exe = podman_bin(cfg)
+    if not exe:
+        return -1
+    try:
+        return subprocess.run([exe, *args], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout).returncode
+    except (OSError, subprocess.SubprocessError):
+        return -1
+
+
+def _abs_safe(v) -> bool:
+    """shell・-v の区切りに使えない文字（空白・引用符・$・: ・,）のない絶対パスか。"""
+    return isinstance(v, str) and os.path.isabs(v) and _safe(v) and not any(c in v for c in ":,") and ".." not in v.split("/")
+
+
+def radiance_spec(cfg: dict, alias: str, m: dict, taken: set | None = None) -> tuple[dict | None, list[str]]:
+    """radiance の項目を検めて {image, model_dir, config, port, name, slots, network, ctx, yaml_*} にする。値は shell を通さない配列の引数になるので
+    空白・引用符・$・改行・相対パス・digest の無い像は断る。名前は cdnode-radiance- で始まる物だけ（kill・rm を他のコンテナへ向けさせない）。"""
+    probs: list[str] = []
+    image = m.get("image")
+    if not (isinstance(image, str) and _IMAGE_RE.match(image)):
+        probs.append("image は <像>@sha256:<64 桁の 16 進> の形（digest 固定）だけです")
+    md, conf = m.get("model_dir"), m.get("config")
+    md = os.path.expanduser(md) if isinstance(md, str) else md
+    conf = os.path.expanduser(conf) if isinstance(conf, str) else conf
+    if not _abs_safe(md):
+        probs.append("model_dir は空白・引用符・$・: ・, のない絶対パスです")
+    if not _abs_safe(conf):
+        probs.append("config は空白・引用符・$・: ・, のない絶対パス（YAML）です")
+    port = m.get("port")
+    if isinstance(port, bool) or not isinstance(port, int) or not 1024 <= port <= 65535:
+        probs.append("port は 1024〜65535 の整数です（127.0.0.1 の口）")
+    else:
+        if port in steamshine_ports(cfg["steamshine"]["conf"]):
+            probs.append(f"port={port} は SteamShine の口と重なります")
+        if port in (cfg.get("listen_port"), cfg["swap"]["port"]):
+            probs.append(f"port={port} は代理・llama-swap の口と重なります")
+    name = m.get("name")
+    if name is None:
+        name = RADIANCE_PREFIX + alias
+    if not (isinstance(name, str) and _NAME_RE.match(name) and name.startswith(RADIANCE_PREFIX)):
+        probs.append(f"name は {RADIANCE_PREFIX} で始まる英数字と ._- の名前です（既定は {RADIANCE_PREFIX}<別名>）")
+    slots = m.get("slots", 1)
+    if isinstance(slots, bool) or not isinstance(slots, int) or not 1 <= slots <= 256:
+        probs.append("slots は 1〜256 の整数です（Radiance の max-num-seqs と同じ値）")
+    network = m.get("network")
+    if network is not None and not (isinstance(network, str) and _NAME_RE.match(network)):
+        probs.append("network は英数字と ._- の名前です")
+    if taken is not None and not probs:
+        for k, v in (("port", port), ("name", name)):
+            if (k, v) in taken:
+                probs.append(f"{k}={v} が別の radiance の項目と重なります")
+    if probs:
+        return None, probs
+    spec = {"image": image, "model_dir": md.rstrip("/") or "/", "config": conf, "port": port, "name": name, "slots": slots, "network": network,
+            "ctx": 0, "yaml_slots": None, "yaml_port": None}
+    try:                                      # 設定の YAML は読むだけ（max-model-len と、slots・port が合っているかの確認用）
+        with open(conf, encoding="utf-8", errors="replace") as f:
+            txt = f.read(1 << 20)
+        for key, k2 in (("max-model-len", "ctx"), ("max-num-seqs", "yaml_slots"), ("port", "yaml_port")):
+            mm = re.search(r"^\s*" + key + r"\s*:\s*(\d+)\s*(?:#.*)?$", txt, re.M)
+            if mm:
+                spec[k2] = int(mm.group(1))
+    except OSError:
+        pass
+    return spec, []
+
+
+def radiance_cmd(cfg: dict, spec: dict) -> list[str]:
+    """podman run の引数の並び（shell を通さない）。127.0.0.1 の口だけ・取得しない・名前を固定して前回の残りは置き換える。"""
+    cmd = [podman_bin(cfg) or "podman", "run", "--pull", "never", "--rm", "--replace", "--name", spec["name"], "--label", RADIANCE_LABEL]
+    if spec["network"]:
+        cmd += ["--network", spec["network"]]
+    p = spec["port"]
+    cmd += ["-p", f"127.0.0.1:{p}:{p}", "--init", "--ulimit", "host", "--device", "/dev/kfd", "--device", "/dev/dri",
+            "-v", f"{spec['model_dir']}:/models:ro", "-v", f"{os.path.dirname(spec['config'])}:/conf:ro",
+            spec["image"], "--config", "/conf/" + os.path.basename(spec["config"])]
+    return cmd
+
+
+def radiance_missing(cfg: dict, spec: dict) -> list[str]:
+    """radiance の部品で足りない物（podman・model_dir・config・像）。像は tick が更新した確認の結果（まだ確かめていなければ在る扱い）。"""
+    miss = [] if podman_bin(cfg) else ["podman"]
+    if not os.path.isdir(spec["model_dir"]):
+        miss.append(spec["model_dir"])
+    if not os.path.isfile(spec["config"]):
+        miss.append(spec["config"])
+    if not miss[:1] == ["podman"] and not _IMAGE_OK.get(spec["image"], True):
+        miss.append("image:" + spec["image"])
+    return miss
+
+
+def refresh_radiance_images(cfg: dict) -> None:
+    """設定の radiance の像が手元にあるか（podman image exists）を確かめて覚える。呼ぶのは tick の部品の確認（10 秒に 1 回）と必要時起動の診断だけ。"""
+    refs = {m["image"] for m in cfg["models"].values() if model_runtime(m) == "radiance" and isinstance(m.get("image"), str) and _IMAGE_RE.match(m["image"])}
+    for ref in refs:
+        _IMAGE_OK[ref] = bool(podman_bin(cfg)) and _podman(cfg, ["image", "exists", ref], 10.0) == 0
+    for ref in set(_IMAGE_OK) - refs:
+        del _IMAGE_OK[ref]
+
+
+def radiance_models(cfg: dict) -> dict[str, dict]:
+    """設定の radiance の項目ぜんぶ。別名 → {spec, problems, missing}（使えるのは problems も missing も空の物）。"""
+    out: dict[str, dict] = {}
+    taken: set = set()
+    for alias, m in cfg["models"].items():
+        if model_runtime(m) == "radiance":
+            spec, probs = radiance_spec(cfg, alias, m, taken)
+            if spec:
+                taken |= {("port", spec["port"]), ("name", spec["name"])}
+            out[alias] = {"spec": spec, "problems": probs, "missing": radiance_missing(cfg, spec) if spec else []}
+    return out
+
+
+def radiance_names(cfg: dict) -> list[str]:
+    """設定の radiance のコンテナ名（値が正しい項目だけ。部品が無くても入る）。"""
+    return [v["spec"]["name"] for v in radiance_models(cfg).values() if v["spec"]]
+
+
+def radiance_kill_start(cfg: dict) -> list:
+    """設定の全コンテナへ `podman kill <name>`（猶予なし）を並べて始める（待たない）。Popen の並び。無い名前への kill の失敗は構わない。"""
+    import subprocess
+
+    exe = podman_bin(cfg)
+    procs = []
+    for name in radiance_names(cfg) if exe else []:
+        try:
+            procs.append(subprocess.Popen([exe, "kill", name], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        except OSError:
+            pass
+    return procs
+
+
+def radiance_rm(cfg: dict) -> None:
+    """設定の全コンテナを `podman rm -f` で片付ける（--rm で消えていれば何も起きない）。"""
+    for name in radiance_names(cfg):
+        _podman(cfg, ["rm", "-f", "-t", "0", name], 10.0)
+
+
+def radiance_sweep(cfg: dict) -> None:
+    """前回の残りを片付ける。代理が起こした物（印のラベルと cdnode-radiance- の名前の両方）だけを kill → rm -f。radiance の項目が無ければ何もしない（podman を起こさない）。"""
+    import subprocess
+
+    exe = podman_bin(cfg)
+    if not exe or not any(model_runtime(m) == "radiance" for m in cfg["models"].values()):
+        return
+    try:
+        res = subprocess.run([exe, "ps", "-a", "--filter", f"label={RADIANCE_LABEL}", "--format", "{{.Names}}"], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10, text=True)
+    except (OSError, subprocess.SubprocessError):
+        return
+    for name in res.stdout.split():
+        if name.startswith(RADIANCE_PREFIX) and _NAME_RE.match(name):
+            _podman(cfg, ["kill", name], 10.0)
+            _podman(cfg, ["rm", "-f", "-t", "0", name], 10.0)
+
+
 def available_models(cfg: dict) -> dict[str, dict]:
     """置いてあるモデル。別名 → {runtime, file, ctx, parallel, extra_args}。models_dir の *.gguf（別名はファイル名・llama.cpp）と設定の models。
     strata の項目は部品（exe と args の中のパス）が揃い、値が安全なときだけ入る（file は exe のパス）。"""
@@ -477,6 +656,12 @@ def available_models(cfg: dict) -> dict[str, dict]:
             spec, probs = strata_spec(cfg, m)
             if spec and not strata_missing(spec):
                 out[alias] = {"runtime": "strata", "file": spec["exe"], "ctx": spec["ctx"], "parallel": 1, "extra_args": [], "strata": spec}
+            continue
+        if rt == "radiance":
+            out.pop(alias, None)
+            spec, probs = radiance_spec(cfg, alias, m)
+            if spec and not radiance_missing(cfg, spec):
+                out[alias] = {"runtime": "radiance", "file": spec["config"], "ctx": spec["ctx"], "parallel": spec["slots"], "extra_args": [], "radiance": spec}
             continue
         if rt != "llama.cpp":
             continue
@@ -504,6 +689,13 @@ def swap_yaml(cfg: dict) -> str:
                       '    proxy: "http://127.0.0.1:${PORT}"', "    checkEndpoint: /health"]
             if sp["env"]:
                 lines += ["    env:"] + [f"      - {json.dumps(e)}" for e in sp["env"]]
+            continue
+        if m["runtime"] == "radiance":
+            rs = m["radiance"]
+            lines += [f'  {json.dumps(alias)}:', f"    ttl: {ttl}", "    cmd: |", "      " + " ".join(radiance_cmd(cfg, rs)),
+                      # ttl・unload で llama-swap が止めるときは名前で kill（前面の podman だけ殺してもコンテナが残るおそれがあるため）
+                      f"    cmdStop: {podman_bin(cfg) or 'podman'} kill {rs['name']}",
+                      f'    proxy: "http://127.0.0.1:{rs["port"]}"', "    checkEndpoint: /health"]
             continue
         cmd = [os.path.expanduser(ll["binary"]), "--host", "127.0.0.1", "--port", "${PORT}", "-m", m["file"],
                "--parallel", str(m["parallel"]), "-c", str(m["ctx"]), "-ngl", str(m.get("ngl", ll["ngl"])), "--alias", alias, "--metrics",
@@ -1036,6 +1228,7 @@ class Supervisor:
         import subprocess
 
         try:
+            radiance_sweep(self.cfg)       # 前回の残りのコンテナ（radiance の項目があるときだけ）
             os.makedirs(self.state_dir, exist_ok=True)
             with open(os.path.join(self.state_dir, "llama-swap.yaml"), "w") as f:
                 f.write(swap_yaml(self.cfg))
@@ -1147,6 +1340,9 @@ class Supervisor:
             self.server_state = "stopping"
         marks: dict = {}
         killed = False
+        # radiance のコンテナは名前で kill する（前面の podman だけを殺してもコンテナが残るおそれ）。子孫の SIGKILL と並べて、先に始める
+        pk_t0 = time.monotonic()
+        pk = radiance_kill_start(self.cfg) if p is not None else []
         if p is not None and p.poll() is None:
             yc = self.cfg["yield"]
             kids = self._descendants([p.pid]) if fast else {}
@@ -1176,11 +1372,24 @@ class Supervisor:
                     p.wait(timeout=5)
                 except Exception:  # noqa: BLE001 - 回収できなくても続ける
                     pass
+        for q in pk:                   # podman kill の終わりを待つ（かかった時間を last_yield に出す）
+            try:
+                q.wait(timeout=5)
+            except Exception:  # noqa: BLE001
+                try:
+                    q.kill()
+                except OSError:
+                    pass
+        if pk:
+            marks["podman_kill_s"] = round(time.monotonic() - pk_t0, 3)
+        t_done = time.monotonic()
+        if p is not None:
+            radiance_rm(self.cfg)      # kill の後に rm -f で片付ける（--rm で消えていれば何も起きない）
         with self.lock:
             self.proc, self.server_state = None, "stopped"
             self.loaded, self.switched_at, self.slots = (), 0.0, None
         if fast and p is not None:
-            total = round(time.monotonic() - t0, 3)
+            total = round(t_done - t0, 3)
             self.last_yield = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "reason": reason, "total_s": total, "killed": killed, **marks}
             emit(self.cfg, "child_yielded", reason=reason, total_s=total, killed=killed, **marks)
             print(f"yield: reason={reason} total_s={total} killed={killed} {marks}", file=sys.stderr, flush=True)
@@ -1287,15 +1496,17 @@ class Supervisor:
         at, cur = self._missing
         if now - at >= 10:
             cur = []
-            av, st = available_models(self.cfg), strata_models(self.cfg)
+            refresh_radiance_images(self.cfg)
+            av, st, rd = available_models(self.cfg), strata_models(self.cfg), radiance_models(self.cfg)
             llama_any = any(m["runtime"] == "llama.cpp" for m in av.values())
             if not os.access(os.path.expanduser(self.cfg["swap"]["binary"]), os.X_OK):
                 cur.append("llama-swap")
-            if (llama_any or not st) and not os.access(os.path.expanduser(self.cfg["llama"]["binary"]), os.X_OK):     # strata だけなら llama-server は要らない
+            if (llama_any or not (st or rd)) and not os.access(os.path.expanduser(self.cfg["llama"]["binary"]), os.X_OK):     # strata・radiance だけなら llama-server は要らない
                 cur.append("llama-server")
             if not av:
                 cur.append("models")
                 cur += [f"strata:{a}" for a, v in st.items() if v["problems"] or v["missing"]]
+                cur += [f"radiance:{a}" for a, v in rd.items() if v["problems"] or v["missing"]]
             self._missing = (now, cur)
         return cur
 
@@ -1541,6 +1752,7 @@ class Supervisor:
             "server": {"state": self.server_state, "pid": self.proc.pid if self.proc else None,
                        "loaded": list(self.loaded), "available": list(self.cd_available) if self.cd else sorted(avail),
                        "runtimes": {} if self.cd else {a: avail[a]["runtime"] for a in sorted(avail)},
+                       "model_slots": {} if self.cd else {a: avail[a]["parallel"] for a in sorted(avail)},
                        "slots": self.slots,
                        "missing": list(self._missing[1]) if self.server_state == "not_installed" else [],
                        "last_error": self.last_error},
@@ -2523,7 +2735,7 @@ class AgentServer:
             return self._busy_503(c)
         loaded = set(self.sup.loaded)
         data = [{"id": a, "object": "model", "owned_by": self.cfg["node_id"], "loaded": a in loaded,
-                 "ctx": m["ctx"], "parallel": m["parallel"], "runtime": m["runtime"]} for a, m in available_models(self.cfg).items()]
+                 "ctx": m["ctx"], "parallel": m["parallel"], "slots": m["parallel"], "runtime": m["runtime"]} for a, m in available_models(self.cfg).items()]
         self._respond(c, 200, {"object": "list", "data": data})
 
     # ---- 必要時起動の操作
@@ -2977,6 +3189,7 @@ def cmd_run(config_path: str) -> int:
         return 2
     sup = Supervisor(cfg)
     sup.realtime = True
+    radiance_sweep(cfg)         # 前回の残り（落ちた代理が起こしたコンテナ）を片付ける。radiance の項目があるときだけ
     httpd = build_server(cfg, sup)
     sd = os.path.expanduser(cfg["state_dir"])
     trim_jsonl(os.path.join(sd, "events.jsonl"))

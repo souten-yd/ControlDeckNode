@@ -121,6 +121,37 @@ install.sh は /etc/os-release の ID が `steamos` なら steamos、それ以�
 実機の数字（2026-12-19・Steam Deck・RX 9070 XT 16 GB・Qwen4-35B-A3B）: Strata Balanced 63.2〜63.8 tok/s（混ざり 1.7〜2.4）・llama.cpp Vulkan Q4_K_M 44.1 tok/s（4.0〜4.8）。読み込み 4.5〜8.1 秒。エンジンの RSS 22.5 GB（RssAnon 3.3 GB・ほかはファイルのページ）。止めてから VRAM の解放まで 0.42〜0.46 秒。
 Strata が作った派生には作った機械の絶対パスが入っていて別の機械では動かない（docs/ISSUES.md #33）。
 
+## radiance（podman のコンテナのランタイム。0.6.0〜。CONTRACT.md 2.2 節）
+`models` の項目に `"runtime": "radiance"`。Radiance（公式の像を digest 固定）を rootless podman で動かし、llama-swap の下で起こす・外す。設定の例（`config` は Radiance の YAML で読むだけ。中身の `server.port` と `max-num-seqs` は項目の `port`・`slots` と同じ値にする）:
+```json
+{"models": {"qwen4-35b-radiance": {"runtime": "radiance",
+   "image": "docker.io/stilldeadcode/radiance@sha256:b56da29bb34220667a785a6f0c576ab4ba8d5a371dfea884c1f62b3f79502c51",
+   "model_dir": "/home/deck/radiance/models/qwen4-35b", "config": "/home/deck/radiance/conf/qwen4-35b.yaml", "port": 8100, "slots": 8}}}
+```
+```yaml
+# /home/deck/radiance/conf/qwen4-35b.yaml（実機で動いた設定。model は /models/…）
+server: {host: 0.0.0.0, port: 8100}      # コンテナの中。外へは 127.0.0.1:8100 だけ出る
+models:
+  - model: /models/qwen4-35b.rad
+    tp: 1
+    placement: expert_tiered
+    host-pool-mib: 17408
+    kv-cache-dtype: i8
+    ngram-placement: disk
+    max-model-len: 32768
+    max-num-seqs: 8
+    checkpoint-slots: 16
+    num-speculative-tokens: 3
+    draft-window: adaptive
+    draft-depth0: on
+memory: {gpu-headroom-mib: 512}
+```
+（YAML の項目名の正確な綴りは実機のセッションの設定を正とする。代理は `max-model-len`・`max-num-seqs`・`port` の 3 つだけ読む。）
+代理が組む podman run: `podman run --pull never --rm --replace --name cdnode-radiance-<別名> -p 127.0.0.1:<port>:<port> --init --ulimit host --device /dev/kfd --device /dev/dri -v <model_dir>:/models:ro -v <configのフォルダ>:/conf:ro <image> --config /conf/<config>`（seccomp は既定のまま・shell なし）。
+- **止め方**: 前面の podman（llama-swap の子）を殺すだけではコンテナが残るおそれがあるので、停止・明け渡しでは名前で `podman kill`（猶予なし）→ `podman rm -f` を必ず実行する。ttl の取り外しは llama-swap の `cmdStop`（名前の kill）と `--rm`。llama-swap を起こす前と代理の起動時に前回の残り（印のラベルと `cdnode-radiance-` の名前の両方が合う物だけ）を片付ける。
+- **実機の数字**（2026-12-20・Steam Deck・RX 9070 XT 16 GB・SteamOS・rootless podman 6.0.2・Radiance 2.11.0・Qwen4-35B-A3B の iq6r-s-v4）: 合計 326.6 tok/s（並列 8。Strata は並列 1 で 70）。読み込み 9〜10 秒・VRAM 16.4 GB・RAM 約 15 GB 増・`podman kill` から VRAM の解放まで 0.31 秒。/health は 200。
+- 並列数 `slots` は ControlDeck へ枠として伝える（`/status` の `server.model_slots`・`/v1/models` の `slots`）。llama-swap の `ttl` は他のモデルと同じ。像は先に `podman pull` で手元に置く（代理は勝手に取得しない。無ければ not_installed）。
+
 ## ゲーム・配信への明け渡し（0.4.0〜。目標: 開始から 2 秒以内に VRAM が空く）
 - `reaper SteamLaunch` の印は 1 回で外す。推論の子がいる間だけ /proc を 0.5 秒おきに見る（`yield.scan_s`）。止め方: 依頼の中断 → unload（0.5 秒で打ち切り）→ SIGTERM → 1 秒で SIGKILL（子孫まで）。別のスレッドで行うので tick と watchdog は止まらない。
   検出→子の終了の秒は出来事 `child_yielded`・journal（`yield: …`）・`/diag` の `last_yield` に残る。**実機で測ってほしい**（試験は偽の子で 1 秒＋α を確かめただけ）。

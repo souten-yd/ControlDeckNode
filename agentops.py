@@ -330,7 +330,7 @@ def _parts(status: dict, rss_core: int | None, cfg: dict | None = None) -> list[
             cur, n = (by_pid[cur].ppid if cur in by_pid else 0), n + 1
         return False
 
-    names = ("llama-swap", "llama-server")
+    names = ("llama-swap", "llama-server", "podman")
     strata_comms = set()
     for v in nodeagent.strata_models(cfg).values():
         if v["spec"]:
@@ -397,6 +397,19 @@ def warnings_of(cfg: dict) -> list[str]:
             w.append(f"strata のモデル {alias} の設定が断られました: " + " / ".join(v["problems"]))
         elif v["missing"]:
             w.append(f"strata のモデル {alias} の部品が置かれていません: " + ", ".join(v["missing"][:5]))
+    if any(nodeagent.model_runtime(m) == "radiance" for m in cfg["models"].values()):
+        nodeagent.refresh_radiance_images(cfg)       # 像が手元にあるか（podman image exists）。必要時起動のこの処理で確かめる
+    for alias, v in nodeagent.radiance_models(cfg).items():
+        if v["problems"]:
+            w.append(f"radiance のモデル {alias} の設定が断られました: " + " / ".join(v["problems"]))
+        elif v["missing"]:
+            w.append(f"radiance のモデル {alias} の部品が置かれていません: " + ", ".join(v["missing"][:5]))
+        else:
+            sp = v["spec"]
+            if sp["yaml_slots"] is not None and sp["yaml_slots"] != sp["slots"]:
+                w.append(f"radiance のモデル {alias}: slots={sp['slots']} と設定の YAML の max-num-seqs={sp['yaml_slots']} が違います（同じ値に）")
+            if sp["yaml_port"] is not None and sp["yaml_port"] != sp["port"]:
+                w.append(f"radiance のモデル {alias}: port={sp['port']} と設定の YAML の port={sp['yaml_port']} が違います（健康確認が通りません）")
     for alias, m in cfg["models"].items():
         if nodeagent.model_runtime(m) not in nodeagent.RUNTIMES:
             w.append(f"モデル {alias} の runtime が分かりません（{' か '.join(nodeagent.RUNTIMES)}）")
@@ -457,6 +470,7 @@ def op_diag(req: dict, runner=None) -> dict:
         "parts": _parts(st, req.get("rss_core_kb"), cfg),
         "network": _safe_network(runner),
         "model_runtimes": {a: m["runtime"] for a, m in nodeagent.available_models(cfg).items()},
+        "model_slots": {a: m["parallel"] for a, m in nodeagent.available_models(cfg).items()},
         "gaming": st.get("reason") in ("gaming", "streaming"), "busy": st.get("busy"), "reason": st.get("reason"), "game": st.get("game"),
         "errors": {"last_error": (st.get("server") or {}).get("last_error"), "recent": abnormal, "update": update or None,
                    "recovery": _json_file(os.path.join(sd, "recovery.json"))},
@@ -610,10 +624,16 @@ def op_models_list(req: dict) -> dict:
     except Exception:  # noqa: BLE001
         pass
     items = []
+    if any(nodeagent.model_runtime(m) == "radiance" for m in cfg["models"].values()):
+        nodeagent.refresh_radiance_images(cfg)
     for alias, m in nodeagent.available_models(cfg).items():
+        if m["runtime"] == "radiance":      # コンテナの像・設定の YAML。大きさ・量子化・載るかは llama.cpp の物差しなので出さない
+            items.append({"id": alias, "runtime": "radiance", "file": os.path.basename(m["file"]), "size_mb": None, "quant": None,
+                          "ctx": m["ctx"], "parallel": m["parallel"], "slots": m["parallel"], "ngl": None, "loaded": alias in loaded, "source": "config", "fits_vram": None})
+            continue
         if m["runtime"] == "strata":      # 大きさ・量子化・載るかは llama.cpp の物差しなので出さない（strata は実機の VRAM で確かめる）
             items.append({"id": alias, "runtime": "strata", "file": os.path.basename(m["file"]), "size_mb": None, "quant": None,
-                          "ctx": m["ctx"], "parallel": m["parallel"], "ngl": None, "loaded": alias in loaded, "source": "config", "fits_vram": None})
+                          "ctx": m["ctx"], "parallel": m["parallel"], "slots": m["parallel"], "ngl": None, "loaded": alias in loaded, "source": "config", "fits_vram": None})
             continue
         try:
             size = os.path.getsize(m["file"])
@@ -622,7 +642,7 @@ def op_models_list(req: dict) -> dict:
         q = QUANT_RE.search(os.path.basename(m["file"]))
         size_mb = size // (1024 * 1024)
         items.append({"id": alias, "runtime": "llama.cpp", "file": os.path.basename(m["file"]), "size_mb": size_mb, "quant": q.group(1).upper() if q else None,
-                      "ctx": m["ctx"], "parallel": m["parallel"], "ngl": m.get("ngl", cfg["llama"]["ngl"]), "loaded": alias in loaded,
+                      "ctx": m["ctx"], "parallel": m["parallel"], "slots": m["parallel"], "ngl": m.get("ngl", cfg["llama"]["ngl"]), "loaded": alias in loaded,
                       "source": "config" if alias in configured else "dir",
                       # 載るかの目安（重み×1.1＋文脈の分の余裕 1GB）。ControlDeck の model_fit と同じく目安で、実際は llama-server のログで確かめる
                       "fits_vram": (size_mb * 1.1 + 1024 <= gpu_total) if gpu_total else None})
@@ -675,8 +695,8 @@ def op_models_remove(req: dict) -> dict:
     if alias in set(req.get("loaded") or []):
         return err(409, "読み込み中のモデルです。外してから", ecode="loaded")
     removed_file = ""
-    if delete_file and alias in avail and avail[alias]["runtime"] == "strata":
-        return err(400, "strata のモデルはファイルを消しません（設定の項目だけ外します）", ecode="outside")
+    if delete_file and alias in avail and avail[alias]["runtime"] in ("strata", "radiance"):
+        return err(400, "strata・radiance のモデルはファイルを消しません（設定の項目だけ外します）", ecode="outside")
     if delete_file and alias in avail:
         root = _models_dir(cfg)
         f = avail[alias]["file"]

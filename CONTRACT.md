@@ -88,7 +88,7 @@
  "busy":false, "reason":null, "since":null, "resume_at":null, "game":null, "manual_disabled":false,
  "gpu":{"vendor":"amd","busy_percent":3,"vram_used_mb":9000,"vram_total_mb":16384},
  "server":{"state":"running","pid":4242,"loaded":["qwen-14b"],"available":["qwen-14b","gemma-12b"],
-           "slots":{"total":2,"in_use":0},"missing":[],"last_error":null},
+           "slots":{"total":2,"in_use":0},"model_slots":{"qwen-14b":2,"gemma-12b":2},"missing":[],"last_error":null},
  "switching":null, "switch_cost":{"seconds":60,"hold_seconds":300,"hold_until":null},
  "inflight":0, "ops":["diag","events","power","update","rollback","logs","models"], "time":1700000000.0}
 ```
@@ -112,7 +112,7 @@ ControlDeck は busy のノードへ振らず、開始前の 503（`X-Node-Busy`
 - 推論の子（llama-swap・llama-server）が動いている間**だけ**、/proc を `yield.scan_s`（既定 0.5 秒）ごとに見る（子がいなければ `poll_interval` のまま＝CPU を増やさない）。
 - 手順: 依頼の中断 → unload（`yield.unload_timeout_s`＝0.5 秒で打ち切り）→ SIGTERM（プロセスグループと子孫）→ `yield.term_wait_s`（1 秒）で SIGKILL（子孫まで）。推論の子に保存すべき状態は無い（プロセスが終われば VRAM は戻る）。
   実運転では**別のスレッド**で行い、tick と見張り（watchdog・systemd notify）を止めない。
-- 記録: 出来事 `child_yielded`（`reason`・`total_s`〔検出→子の終了〕・`killed`・`unload_s`・`term_s`・`kill_s`）と journal（stderr の `yield: …`）。`/diag` の `last_yield`（同じ内容＋`at`）。
+- 記録: 出来事 `child_yielded`（`reason`・`total_s`〔検出→子の終了〕・`killed`・`unload_s`・`term_s`・`kill_s`・radiance があれば `podman_kill_s`）と journal（stderr の `yield: …`）。`/diag` の `last_yield`（同じ内容＋`at`）。
 - 電源の**自動の操作**（自動で眠らせる・切る）は無い（電源は `/control/power` の依頼でだけ動く）。将来足すときは既定を無効にし、条件に SteamShine の状態の口の `power.safe` と、人がデスクトップ・端末を使っていないこと（logind の `IdleHint` など）を入れる。配信中は force でも断る今の形を保つ。
 
 ## 3. 出来事（`/control/events`）
@@ -154,8 +154,8 @@ ControlDeck は busy のノードへ振らず、開始前の 503（`X-Node-Busy`
 | `POST /control/models/load` | `{"model"}` | 202（読み込みは裏で） | 404・503 busy |
 | `POST /control/models/unload` | なし | 200（全部外す） | 503 `server_down` |
 
-### 2.2 モデルごとのランタイム（0.5.0〜）
-設定の `models` の項目に `runtime`（`"llama.cpp"` が既定・`"strata"`）。`GET /control/models` の各項目・`GET /v1/models` の各項目・`/status` の `server.runtimes`（別名 → runtime）・`/diag` の `model_runtimes` に出る（strata は `size_mb`・`quant`・`ngl`・`fits_vram` が null・`parallel` は 1・`ctx` は `--max-context`〔無ければ 0〕）。
+### 2.2 モデルごとのランタイム（0.5.0〜。radiance は 0.6.0〜）
+設定の `models` の項目に `runtime`（`"llama.cpp"` が既定・`"strata"`・`"radiance"`）。`GET /control/models` の各項目・`GET /v1/models` の各項目・`/status` の `server.runtimes`（別名 → runtime）・`/diag` の `model_runtimes` に出る。0.6.0 から枠（並列数）も出る: `GET /control/models`・`GET /v1/models` の各項目の `slots`（llama.cpp は `parallel`・strata は 1・radiance は設定の `slots`）・`/status` の `server.model_slots`（別名 → 枠）・`/diag` の `model_slots`。`server.slots`（`total`・`in_use`）は今の読み込み済みの 1 つの使用中の数で、従来どおり（strata は `size_mb`・`quant`・`ngl`・`fits_vram` が null・`parallel` は 1・`ctx` は `--max-context`〔無ければ 0〕）。
 - `llama.cpp`: 従来どおり（`file`・`ctx`・`parallel`・`ngl`・`extra_args`）。
 - `strata`: 既定の形は `control`（Strata の components/control/<版> の絶対パス）と `run_config`（run config の JSON の絶対パス）。代理が `exe=<control>/python/bin/python3`・`args=serve/server.py --engine strata --config <run_config> --host 127.0.0.1 --no-api-key --offline`（＋任意の `args`）・`cwd=<control>`・`env PYTHONPATH=<control>` を組み、`port_arg`（既定 `--port`。設定 `strata.port_arg` か項目ごと）と llama-swap の `${PORT}` を足す。STRATA_* の env は run config の JSON の中で渡る。
   control を使わず `exe`（絶対パス・PATH から探さない）・`args`・`cwd`（任意）を直に書く形も可。`env` は名前が `STRATA_`・`HIP_`・`ROCR_`・`HSA_`・`ROCM_`・`AMD_`・`MIOPEN_`・`GPU_` で始まる物と、値が cwd と同じ `PYTHONPATH` だけ（ほかは断る）。
@@ -163,6 +163,11 @@ ControlDeck は busy のノードへ振らず、開始前の 503（`X-Node-Busy`
   llama-swap の設定は `cmd`（空白区切り）・`proxy: http://127.0.0.1:${PORT}`・`checkEndpoint: /health`・`env`（NAME=VALUE の並び）。cwd は `/usr/bin/env -C <cwd>`（exec で置き換わり pid はそのまま）。
   部品の確認（not_installed の判定）: exe が実行でき、args と run_config の JSON の中の `/` で始まる値（--pack・--native・--ple-gguf・tokenizer・mmproj など）が在ること。足りない物は `server.missing` に `strata:<別名>`（ほかに使えるモデルがあれば止めず `/diag` の warnings だけ）。strata だけの設定では `llama-server` は要らない。
   明け渡し（2.1 節）は子孫をたどって止めるので、strata の control（Python）の下のエンジン（別のプロセスグループ）も止まる。
+
+- `radiance`（0.6.0〜。podman のコンテナ）: 項目は `image`（`<像>@sha256:<64 桁>` の digest 固定だけ）・`model_dir`（モデルのフォルダの絶対パス・`/models:ro` で渡す）・`config`（Radiance の YAML の絶対パス。読むだけで書き換えない。置かれたフォルダを `/conf:ro` で渡し `--config /conf/<ファイル名>`）・`port`（127.0.0.1 の口。1024〜65535・SteamShine・代理・llama-swap の口と、ほかの項目と重ならない）・`name`（コンテナ名。`cdnode-radiance-` で始まる物だけ。既定は `cdnode-radiance-<別名>`）・`slots`（並列数 = YAML の `max-num-seqs`。既定 1）・`network`（任意。podman の網の名前）。`ctx` は YAML の `max-model-len`（無ければ 0）。
+  代理が llama-swap の `cmd` に `podman run --pull never --rm --replace --name <name> --label io.controldeck.node=1 [--network <n>] -p 127.0.0.1:<port>:<port> --init --ulimit host --device /dev/kfd --device /dev/dri -v <model_dir>:/models:ro -v <configのフォルダ>:/conf:ro <image> --config /conf/<config>` を配列の引数の並びで書く（shell を通さない・0.0.0.0 に出さない・勝手に取得しない）。`proxy: http://127.0.0.1:<port>`（固定）・`checkEndpoint: /health`・`cmdStop: podman kill <name>`（ttl の取り外しでも名前で止める）。値（image・model_dir・config・name・network）に空白・引用符・バッククォート・バックスラッシュ・改行・`$`、`model_dir`・`config` に `:`・`,`・`..`、相対パス、digest の無い像があればその項目ごと断る（`/diag` の warnings）。YAML の `max-num-seqs`・`port` が `slots`・`port` と違えば `/diag` の warnings。
+  **止め方**: 停止・再起動・終了・ゲームへの明け渡しのとき、llama-swap の子（前面の podman）への信号だけに頼らず、**名前で `podman kill <name>`（猶予なし）→ `podman rm -f <name>`**を必ず実行する（前面の podman が先に死んでいても）。明け渡しでは podman kill を子孫の SIGKILL と並べて始め、`last_yield`・出来事 `child_yielded` に `podman_kill_s`（podman kill の始めから終わりまで）が入る。llama-swap を起こす前と代理の起動時に、前回の残り（ラベル `io.controldeck.node=1` かつ名前が `cdnode-radiance-` で始まる物だけ）を kill → rm -f で片付ける（radiance の項目が無いときは podman を起こさない）。
+  部品の確認: podman の実行ファイル（設定 `radiance.podman`・無ければ PATH）・像が手元にあること（`podman image exists`。10 秒に 1 回の確認で更新）・`model_dir`・`config`。足りない物は `server.missing` に `radiance:<別名>`（ほかに使えるモデルがあれば止めず `/diag` の warnings だけ）。radiance だけの設定では `llama-server` は要らない。
 
 `upstream.mode=controldeck` のときの `/control/models`: `GET` は `{"models":[{"id","loaded","source":"controldeck"}],"disk":null,"vram_total_mb"}`、`load` はゲートウェイの `/models/{m}/load` へ頼む（202。名前は英数字と `._:-`）、
 `add`・`remove`・`unload` は **409 `unsupported`**（`{"error":{"type":"refused","code":"unsupported"}}`。モデルの登録・消去・解放は ControlDeck 側の仕事）。`refusal_codes` に `unsupported` を足した。
@@ -175,7 +180,7 @@ ControlDeck は busy のノードへ振らず、開始前の 503（`X-Node-Busy`
 `version`・`current`・`previous`・`lkg`（最後に正常だった版）・`bad_versions`（ループで戻した版）・
 `restarts`（`starts_24h`・`crashes_24h`・`recent`・`child`〔子の起こし直しの時刻と理由〕・`child_paused_until`）・`child`（`/status` の server）・
 `gpu`（`/status` の gpu＋`temp_c`）・`disk`（ホーム・models_dir・状態の空き）・`memory`（`available_mb`・`total_mb`・`unit`〔cgroup の current・high・max〕・`core_rss_kb`・`ops_rss_kb`）・
-`parts`（起きている部品と RSS: `core`〔常に〕・`ops`〔診断の処理〕・`llama-swap`・`llama-server`・strata の exe 名〔モデルごと〕）・`model_runtimes`（2.2 節）・`network`（1.1 節のペアの `network` と同じ形）・
+`parts`（起きている部品と RSS: `core`〔常に〕・`ops`〔診断の処理〕・`llama-swap`・`llama-server`・strata の exe 名〔モデルごと〕・`podman`）・`model_runtimes`・`model_slots`（2.2 節）・`network`（1.1 節のペアの `network` と同じ形）・
 `gaming`・`busy`・`reason`・`game`・`errors`（`last_error`・`recent`〔最近の異常の出来事〕・`update`〔最後の更新の記録〕・`recovery`〔guard.sh の最後の記録 recovery.json。`event`・`reason`・`trial`・`detail`〕）・
 `stream_source`（配信の判定の出どころ: `judged_by` は `activity`〔SteamShine の状態の口〕・`serverinfo`・`proc`〔/proc のゲーム検出〕・`none`〔SteamShine が動いていない・見ていない〕、`steamshine_running`、
 `activity` と `serverinfo` それぞれの `last_try_at`・`last_ok_at`〔最後に読めた時刻〕・`last_error`〔読めなかった理由の符号: `http_<コード>`・`bad_json`・`bad_schema`・`bad_http`・`timeout`・`unreachable`・`error`〕）・
