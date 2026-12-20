@@ -126,7 +126,7 @@ def make_root(dest: Path, version: str) -> Path:
     """node-agent の写し（配る物だけ）を dest に作り、__version__ を version にする。CONTRACT.md が無ければ仮の物を置く
     （package.py の INCLUDE が要求する。無いと package.py が落ちる）。"""
     dest.mkdir(parents=True, exist_ok=True)
-    for f in ("nodeagent.py", "gamedetect.py", "agentops.py", "webui.py", "guard.sh", "install.sh", "README.md", "CONTRACT.md"):
+    for f in ("nodeagent.py", "gamedetect.py", "agentops.py", "modelcache.py", "webui.py", "guard.sh", "install.sh", "README.md", "CONTRACT.md"):
         src = AGENT_DIR / f
         if src.exists():
             shutil.copy2(src, dest / f)

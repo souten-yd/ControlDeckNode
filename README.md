@@ -121,6 +121,13 @@ install.sh は /etc/os-release の ID が `steamos` なら steamos、それ以�
 実機の数字（2026-12-19・Steam Deck・RX 9070 XT 16 GB・Qwen4-35B-A3B）: Strata Balanced 63.2〜63.8 tok/s（混ざり 1.7〜2.4）・llama.cpp Vulkan Q4_K_M 44.1 tok/s（4.0〜4.8）。読み込み 4.5〜8.1 秒。エンジンの RSS 22.5 GB（RssAnon 3.3 GB・ほかはファイルのページ）。止めてから VRAM の解放まで 0.42〜0.46 秒。
 Strata が作った派生には作った機械の絶対パスが入っていて別の機械では動かない（docs/ISSUES.md #33）。
 
+## モデルの取得と保存（0.7.0〜。CONTRACT.md 2.3 節）
+推論 PC の model-share（読み取りだけ）から、必要なモデルを代理が自分で取りに行き、容量の上限の中で保っておく（手作業の rsync をなくす）。
+- 住所は ControlDeck が送る（設定 › 計算の場所 › 各ノード）。手元の Web 画面（http://127.0.0.1:8794）の「モデルの保存」でも見られ・変えられ、共有の一覧から選んで取れる。
+- 途中から再開（Range）・sha256 を照合してから置く（共有に計算済みが無いときは「照合なし」）・ゲーム中は止める（既定）・上限を超えたら古い順（固定・読み込み中・手で置いた物は消さない）。
+- 作った機械の絶対パスが入った派生（Strata など。台帳 #33）は取る前に断る。GGUF（llama.cpp）と、絶対パスの無いフォルダ（Radiance の入れ物など）が対象。
+- 実機の確かめ方: `curl -k -H "Authorization: Bearer <鍵>" https://<ノード>:8791/control/cache`（状態）。小さなファイルで 1 回通してから大きなモデルを頼む。
+
 ## radiance（podman のコンテナのランタイム。0.6.0〜。CONTRACT.md 2.2 節）
 `models` の項目に `"runtime": "radiance"`。Radiance（公式の像を digest 固定）を rootless podman で動かし、llama-swap の下で起こす・外す。設定の例（`config` は Radiance の YAML で読むだけ。中身の `server.port` と `max-num-seqs` は項目の `port`・`slots` と同じ値にする）:
 ```json

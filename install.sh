@@ -294,10 +294,10 @@ deploy_release() {
   if [ "$cur" != "$ver" ]; then
     rm -rf "$dest.new"; mkdir -p "$dest.new"
     cp -p "$src/nodeagent.py" "$src/gamedetect.py" "$dest.new/"
-    for f in agentops.py webui.py guard.sh install.sh README.md CONTRACT.md; do [ -f "$src/$f" ] && cp -p "$src/$f" "$dest.new/"; done
+    for f in agentops.py modelcache.py webui.py guard.sh install.sh README.md CONTRACT.md; do [ -f "$src/$f" ] && cp -p "$src/$f" "$dest.new/"; done
     printf '%s\n' "$ver" > "$dest.new/VERSION"
     chmod 644 "$dest.new/nodeagent.py" "$dest.new/gamedetect.py"; chmod 755 "$dest.new/install.sh" 2>/dev/null || true
-    [ -f "$dest.new/agentops.py" ] && chmod 644 "$dest.new/agentops.py"
+    [ -f "$dest.new/agentops.py" ] && chmod 644 "$dest.new/agentops.py" "$dest.new/modelcache.py"
     [ -f "$dest.new/webui.py" ] && chmod 644 "$dest.new/webui.py"
     rm -rf "$dest"; mv "$dest.new" "$dest"
     compile_release "$dest"

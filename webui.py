@@ -24,7 +24,7 @@ import time
 
 DEFAULT_PORT = 8794
 IDLE_S = 300.0
-BODY_MAX = 1024
+BODY_MAX = 65536
 ROLES = ("primary", "controller", "user")
 
 
@@ -122,6 +122,15 @@ button.primary{background:var(--acc);border-color:var(--acc);color:#fff;font-wei
 <section><h2>今の状態</h2><div id="state"><span class="mut">読み込み中…</span></div></section>
 <section><h2>つないである機器</h2><div id="clients"><span class="mut">読み込み中…</span></div>
 <div class="mut mt" id="intro"></div></section>
+<section><h2>モデルの保存</h2>
+<div id="mc"><span class="mut">読み込み中…</span></div>
+<div class="bar mt"><label class="mut" for="mcurl">共有の住所（model-share）</label><input id="mcurl" size="28" placeholder="192.168.68.10:8789">
+<label class="mut" for="mcmax">上限（GB・0 は自動）</label><input id="mcmax" size="5" type="number" min="0">
+<label class="mut"><input id="mcevict" type="checkbox"> 古い物から自動で消す</label><label class="mut"><input id="mcgame" type="checkbox"> ゲーム中も取る（帯域を絞る）</label>
+<button id="mcsave">保存</button></div>
+<div id="mcmsg" class="warn"></div>
+<div class="bar mt"><button id="mclist">共有から取るモデルを選ぶ</button></div>
+<div id="mcremote" class="mt"></div></section>
 </main>
 <script nonce="__NONCE__">
 const TOKEN="__TOKEN__";
@@ -175,6 +184,49 @@ $("pair").onclick=async()=>{
   deadline=Date.now()+j.expires_in*1000;$("pairbox").className="";tick();
 };
 function tick(){const s=(deadline-Date.now())/1000;if(s<=0){$("pairbox").className="hide";$("code").textContent="";return;}$("left").textContent=fmt(s);setTimeout(tick,500);}
+function gb(n){return (n/1e9).toFixed(1)+" GB";}
+function ago(t){if(!t)return "—";const s=Math.max(0,Date.now()/1000-t);return s<3600?Math.round(s/60)+" 分前":s<172800?Math.round(s/3600)+" 時間前":Math.round(s/86400)+" 日前";}
+let mcInit=false;
+function button(label,fn){const b=document.createElement("button");b.textContent=label;b.onclick=fn;return b;}
+function renderMc(j){
+  const box=$("mc");box.textContent="";
+  if(!j||j.error){box.textContent="読めません: "+(j&&j.error||"");return;}
+  const st=j.settings;
+  if(!mcInit){$("mcurl").value=st.share_url||"";$("mcmax").value=st.max_gb||0;$("mcevict").checked=!!st.auto_evict;$("mcgame").checked=!!st.fetch_while_gaming;mcInit=true;}
+  row(box,"保存の上限",gb(j.limit_bytes)+(j.limit_source==="auto"?"（自動）":""));
+  row(box,"使っている量（共有から取った分）",gb(j.managed_bytes));
+  if(j.disk)row(box,"ディスクの空き",gb(j.disk.free_bytes));
+  const job=j.job||{};
+  if(job.state==="running"||(j.queue||[]).length){
+    const pct=job.bytes_total?Math.floor(100*job.bytes_done/job.bytes_total):0;
+    row(box,"取得",(job.state==="paused"?"一時停止（"+(job.paused_reason||"")+"）":"取得中 "+pct+"%")+(job.message?"・"+job.message:"")+"・順番待ち "+(j.queue||[]).length,"warn");
+    const c=document.createElement("div");c.append(button("取り消す",async()=>{await api("/api/cache/cancel",{});refreshMc();}));box.append(c);
+  }else if(job.state==="error"){row(box,"前回の取得","失敗: "+(job.message||""),"warn");}
+  (j.items||[]).forEach(it=>{
+    const d=document.createElement("div");d.className="row";const a=document.createElement("span");
+    a.textContent=it.name+"（"+gb(it.size)+"・最後に使った "+ago(it.last_used_at)+(it.loaded?"・使用中":"")+(it.origin==="manual"?"・手で置いた":"")+(it.verified===false?"・照合なし":"")+")";
+    const b=document.createElement("span");
+    if(it.origin==="share"){
+      b.append(button(it.pinned?"固定を外す":"固定",async()=>{await api("/api/cache/pin",{id:it.id,pinned:!it.pinned});refreshMc();}));
+      if(!it.loaded)b.append(" ",button("消す",async()=>{if(confirm(it.name+" を消します。よろしいですか")){const r=await api("/api/cache/remove",{id:it.id});if(r.error)$("mcmsg").textContent=r.error;refreshMc();}}));
+    }else b.textContent=it.pinned?"固定":"";
+    d.append(a,b);box.append(d);});
+}
+async function refreshMc(){if(document.hidden)return;try{renderMc(await api("/api/cache"));}catch(e){}}
+$("mcsave").onclick=async()=>{
+  const r=await api("/api/cache/settings",{share_url:$("mcurl").value.trim(),max_gb:Number($("mcmax").value||0),auto_evict:$("mcevict").checked,fetch_while_gaming:$("mcgame").checked});
+  $("mcmsg").textContent=r.error?("できませんでした: "+r.error):(r.warning||"保存しました");refreshMc();
+};
+$("mclist").onclick=async()=>{
+  const box=$("mcremote");box.textContent="読み込み中…";
+  const r=await api("/api/cache/remote");box.textContent="";
+  if(r.error){box.textContent="共有を読めません: "+r.error;return;}
+  (r.units||[]).forEach(u=>{
+    const d=document.createElement("div");d.className="row";const a=document.createElement("span");a.textContent=u.label+"（"+gb(u.size)+"・"+u.root+(u.kind==="folder"?"・フォルダ":"")+"）";
+    const b=button("取る",async()=>{const q=await api("/api/cache/fetch",u.kind==="folder"?{root:u.root,dir:u.dir}:{root:u.root,paths:u.paths});$("mcmsg").textContent=q.error?("できませんでした: "+q.error):"順番待ちに入れました";refreshMc();});
+    d.append(a,b);box.append(d);});
+};
+refreshMc();setInterval(refreshMc,3000);
 refresh();setInterval(refresh,3000);document.addEventListener("visibilitychange",refresh);
 </script></body></html>
 """
@@ -255,6 +307,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
             return self._send(200, body=page, ctype="text/html; charset=utf-8",
                               extra={"Set-Cookie": f"cdn_csrf={s.csrf}; Path=/; SameSite=Strict; HttpOnly", "Content-Security-Policy": csp})
+        if self.path in ("/api/cache", "/api/cache/remote"):
+            return self._cache(self.path[len("/api/cache"):].strip("/") or "state", {})
         if self.path == "/api/state":
             r = ctl_call(s.cfg, {"op": "status"})
             return self._send(200, {"core": False} if not r or not r.get("ok") else {**r, "core": True})
@@ -265,6 +319,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not self._checks(True):
             return
         s, body = self.server, self._json()
+        if self.path.startswith("/api/cache/"):
+            return self._cache(self.path[len("/api/cache/"):], body)
         if self.path == "/api/pair":
             role = body.get("role", "user")
             if role not in ROLES:
@@ -277,6 +333,42 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if r is None:
             return self._send(200, {"ok": False, "error": "core_down"})
         self._send(200, r)
+
+    def _cache(self, sub: str, body: dict) -> None:
+        """モデルの保存の画面。台帳・設定・順番待ちのファイルを直に読み書きする（同じ利用者・loopback だけ。芯を通さない）。"""
+        import modelcache
+
+        cfg = dict(self.server.cfg)
+        cfg.setdefault("_config_path", os.path.expanduser(self.server.cfg_path))
+        ctx = modelcache.Ctx(cfg)
+        try:
+            if sub == "state":
+                return self._send(200, modelcache.state(ctx))
+            if sub == "remote":
+                base = modelcache.settings(ctx)["share_url"]
+                if not base:
+                    raise modelcache.CacheError("no_share_url", "共有の住所を設定してください")
+                return self._send(200, {"units": modelcache.units(modelcache.fetch_listing(base)), "share_url": base})
+            if sub == "settings":
+                new = modelcache.save_settings(ctx, body)
+                warn = ""
+                try:
+                    modelcache.enforce(ctx)
+                except modelcache.CacheError as e:
+                    warn = e.message
+                return self._send(200, {"settings": new, "warning": warn})
+            if sub == "pin":
+                modelcache.set_pin(ctx, str(body.get("id") or ""), bool(body.get("pinned", True)))
+                return self._send(200, {"ok": True})
+            if sub == "fetch":
+                return self._send(200, {"item": modelcache.enqueue(ctx, body, "webui")})
+            if sub == "cancel":
+                return self._send(200, {"cancelled": modelcache.cancel(ctx, str(body.get("item_id") or ""))})
+            if sub == "remove":
+                return self._send(200, {"freed_bytes": modelcache.remove_item(ctx, str(body.get("id") or ""), "webui")})
+        except modelcache.CacheError as e:
+            return self._send(200, {"error": e.message, "code": e.code})
+        self._send(404, {"ok": False, "error": "not_found"})
 
     def do_PUT(self) -> None:
         self._send(405, {"ok": False, "error": "method"})
@@ -297,6 +389,7 @@ class UiServer(http.server.HTTPServer):
             self.server_address = sock.getsockname()
         self.port = self.server_address[1]
         self.cfg = cfg
+        self.cfg_path = "~/.config/controldeck-node/config.json"
         self.peer_ok = lambda addr, p: peer_ok(addr, p, os.getuid())
         self.csrf = os.urandom(16).hex()
         self.hosts = {f"127.0.0.1:{self.port}", f"localhost:{self.port}"}
@@ -329,6 +422,7 @@ def main(argv: list[str] | None = None) -> int:
     if os.environ.get("LISTEN_PID") == str(os.getpid()) and os.environ.get("LISTEN_FDS") == "1":
         sock = socket.socket(fileno=3)
     srv = UiServer(sock, int(opt("--port", str(DEFAULT_PORT))), cfg)
+    srv.cfg_path = opt("--config", srv.cfg_path)
     serve_until_idle(srv, float(opt("--idle", str(IDLE_S))))
     srv.server_close()
     return 0

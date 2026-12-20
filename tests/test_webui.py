@@ -83,6 +83,25 @@ class WebBase(PairBase):
         return code, json.loads(raw)
 
 
+class CacheScreenTests(WebBase):
+    def test_cache_api_state_settings_and_guards(self):
+        """目的: 手元の画面でモデルの保存（状態・設定・固定・取得の依頼）が見られ・変えられる。住所は家の中だけ。書き換えは CSRF が要る。
+        根拠: 2026-12-20 依頼 3（住所は手元の Web 画面でも見られ、変えられる）・1（取得の進み具合は API と手元の Web 画面で）。"""
+        code, j = self.wj("GET", "/api/cache")
+        self.assertEqual(code, 200)
+        self.assertEqual(j["items"][0]["origin"], "manual") if j["items"] else None
+        self.assertEqual(self.web("POST", "/api/cache/settings", {"max_gb": 3}, csrf=None)[0], 403)
+        code, j = self.wj("POST", "/api/cache/settings", {"share_url": "192.168.68.10:8789", "max_gb": 3, "fetch_while_gaming": True})
+        self.assertEqual(j["settings"]["share_url"], "http://192.168.68.10:8789")
+        self.assertEqual(j["settings"]["max_gb"], 3)
+        self.assertIn("error", self.wj("POST", "/api/cache/settings", {"share_url": "http://8.8.8.8"})[1])
+        code, j = self.wj("POST", "/api/cache/fetch", {"root": "r", "paths": ["../x.gguf"]})
+        self.assertIn("error", j)
+        code, j = self.wj("POST", "/api/cache/fetch", {"root": "r", "paths": ["m/x.gguf"]})
+        self.assertEqual(j["item"]["root"], "r")
+        self.assertEqual(len(self.wj("GET", "/api/cache")[1]["queue"]), 1)
+
+
 class GuardTests(WebBase):
     def test_page_is_small_japanese_and_has_no_external_resources(self):
         """目的: 1 ページ・日本語・外部の CDN・フォント・スクリプトを読まない。CSP は自分だけ。cookie は SameSite=Strict・HttpOnly で token と同じ値。
