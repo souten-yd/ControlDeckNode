@@ -73,10 +73,12 @@
                      "/control/cache/settings", "/control/cache/fetch", "/control/cache/cancel", "/control/cache/pin", "/control/cache/remove"]},
   "cache": {"fetch_request_gguf": {"root": "data2tb-LLM", "paths": ["Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M.gguf"]},
             "fetch_request_folder": {"root": "strata", "dir": "qwen4-35b-a3b"},
-            "settings_keys": ["share_url", "max_gb", "reserve_gb", "auto_evict", "fetch_while_gaming", "gaming_limit_mbps", "limit_mbps"],
+            "fetch_request_file": {"root": "radiance", "paths": ["qwen4/Q4.rad", "qwen4/tokenizer.json"]},
+            "unit_kinds": ["gguf", "folder", "file"],
+            "settings_keys": ["share_url", "max_gb", "reserve_gb", "auto_evict", "fetch_while_gaming", "gaming_limit_mbps", "limit_mbps", "infer_policy", "infer_limit_mbps"],
             "status_fetch": {"queued": 1, "running": true, "state": "running", "target": "x.gguf", "bytes_done": 1000, "bytes_total": 4000,
                              "speed_bps": 100000, "eta_s": 30, "paused_reason": null, "message": "取得中"},
-            "refusal_codes": ["no_share_url", "bad_share_url", "bad_path", "queue_full", "not_found", "loaded", "unsupported"],
-            "job_error_codes": ["share_unreachable", "not_found", "size_mismatch", "size_changed", "sha256_mismatch", "baked_paths", "over_limit", "too_big", "bad_path"],
+            "refusal_codes": ["no_share_url", "bad_share_url", "bad_path", "queue_full", "not_found", "loaded", "in_use", "unsupported"],
+            "job_error_codes": ["share_unreachable", "not_found", "size_mismatch", "size_changed", "sha256_mismatch", "baked_paths", "over_limit", "too_big", "bad_path", "exists_unmanaged", "alias_exists"],
             "infer_item": {"id": "bge-m3", "object": "model", "owned_by": "steamos-pc", "role": "embedding", "dim": 0}}
 }

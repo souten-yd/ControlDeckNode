@@ -126,6 +126,7 @@ Strata が作った派生には作った機械の絶対パスが入っていて�
 - 住所は ControlDeck が送る（設定 › 計算の場所 › 各ノード）。手元の Web 画面（http://127.0.0.1:8794）の「モデルの保存」でも見られ・変えられ、共有の一覧から選んで取れる。
 - 途中から再開（Range）・sha256 を照合してから置く（共有に計算済みが無いときは「照合なし」）・ゲーム中は止める（既定）・上限を超えたら古い順（固定・読み込み中・手で置いた物は消さない）。
 - 作った機械の絶対パスが入った派生（Strata など。台帳 #33）は取る前に断る。GGUF（llama.cpp）と、絶対パスの無いフォルダ（Radiance の入れ物など）が対象。
+- 0.7.1: (1) 台帳に無い同名のファイル・フォルダが置き先にあれば断る（手で置いた物を上書きせず、台帳にも載せない）。(2) 設定の models が指している物（llama.cpp の file・radiance の model_dir・strata の control・run_config など。集めるのは `modelcache.config_refs` の 1 か所）は消さない。(3) 推論の依頼が走っている間は取得を待つ（既定。`infer_policy: throttle` と `infer_limit_mbps` で絞って取る）。(4) 取得の作業は CPU nice 19・IO ioprio idle（できなければ画面と job.json の `priority` に「unavailable: 理由」。NVMe の IO スケジューラが none だと idle は効かない場合があり、実機で未確認）。(5) 続きから取るときの進み具合の二重計上を直した。(6) フォルダの中に重み（.rad）が複数あるときは 1 ファイルずつ選べる（共通のファイルつき）。(7) `reserve_gb` の既定は 60（ゲームの分。手動の上限のときの取得の可否にも使う）。
 - 実機の確かめ方: `curl -k -H "Authorization: Bearer <鍵>" https://<ノード>:8791/control/cache`（状態）。小さなファイルで 1 回通してから大きなモデルを頼む。
 
 ## radiance（podman のコンテナのランタイム。0.6.0〜。CONTRACT.md 2.2 節）

@@ -199,16 +199,16 @@ function renderMc(j){
   const job=j.job||{};
   if(job.state==="running"||(j.queue||[]).length){
     const pct=job.bytes_total?Math.floor(100*job.bytes_done/job.bytes_total):0;
-    row(box,"取得",(job.state==="paused"?"一時停止（"+(job.paused_reason||"")+"）":"取得中 "+pct+"%")+(job.message?"・"+job.message:"")+"・順番待ち "+(j.queue||[]).length,"warn");
+    row(box,"取得",(job.state==="paused"?"一時停止（"+({inference:"推論の依頼が走っている",gaming:"ゲーム中",streaming:"配信中",power:"電源の操作中",manual:"手動で使わない設定"}[job.paused_reason]||job.paused_reason||"")+"）":"取得中 "+pct+"%")+(job.message?"・"+job.message:"")+"・順番待ち "+(j.queue||[]).length+(job.priority&&String(job.priority.io).startsWith("unavailable")?"・IO の優先度を下げられていません":""),"warn");
     const c=document.createElement("div");c.append(button("取り消す",async()=>{await api("/api/cache/cancel",{});refreshMc();}));box.append(c);
   }else if(job.state==="error"){row(box,"前回の取得","失敗: "+(job.message||""),"warn");}
   (j.items||[]).forEach(it=>{
     const d=document.createElement("div");d.className="row";const a=document.createElement("span");
-    a.textContent=it.name+"（"+gb(it.size)+"・最後に使った "+ago(it.last_used_at)+(it.loaded?"・使用中":"")+(it.origin==="manual"?"・手で置いた":"")+(it.verified===false?"・照合なし":"")+")";
+    a.textContent=it.name+"（"+gb(it.size)+"・最後に使った "+ago(it.last_used_at)+(it.loaded?"・使用中":"")+(it.in_use?"・設定が使っています":"")+(it.origin==="manual"?"・手で置いた":"")+(it.verified===false?"・照合なし":"")+")";
     const b=document.createElement("span");
     if(it.origin==="share"){
       b.append(button(it.pinned?"固定を外す":"固定",async()=>{await api("/api/cache/pin",{id:it.id,pinned:!it.pinned});refreshMc();}));
-      if(!it.loaded)b.append(" ",button("消す",async()=>{if(confirm(it.name+" を消します。よろしいですか")){const r=await api("/api/cache/remove",{id:it.id});if(r.error)$("mcmsg").textContent=r.error;refreshMc();}}));
+      if(!it.loaded&&!it.in_use)b.append(" ",button("消す",async()=>{if(confirm(it.name+" を消します。よろしいですか")){const r=await api("/api/cache/remove",{id:it.id});if(r.error)$("mcmsg").textContent=r.error;refreshMc();}}));
     }else b.textContent=it.pinned?"固定":"";
     d.append(a,b);box.append(d);});
 }
@@ -222,7 +222,7 @@ $("mclist").onclick=async()=>{
   const r=await api("/api/cache/remote");box.textContent="";
   if(r.error){box.textContent="共有を読めません: "+r.error;return;}
   (r.units||[]).forEach(u=>{
-    const d=document.createElement("div");d.className="row";const a=document.createElement("span");a.textContent=u.label+"（"+gb(u.size)+"・"+u.root+(u.kind==="folder"?"・フォルダ":"")+"）";
+    const d=document.createElement("div");d.className="row";const a=document.createElement("span");a.textContent=u.label+"（"+gb(u.size)+"・"+u.root+(u.kind==="folder"?"・フォルダ":u.kind==="file"?"・1 ファイル（共通の物つき）":"")+"）";
     const b=button("取る",async()=>{const q=await api("/api/cache/fetch",u.kind==="folder"?{root:u.root,dir:u.dir}:{root:u.root,paths:u.paths});$("mcmsg").textContent=q.error?("できませんでした: "+q.error):"順番待ちに入れました";refreshMc();});
     d.append(a,b);box.append(d);});
 };
