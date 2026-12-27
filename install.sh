@@ -350,6 +350,8 @@ NotifyAccess=main
 Environment=XDG_RUNTIME_DIR=%t
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
 Environment=MALLOC_ARENA_MAX=2
+# 大きい本文（画像つきの会話・貸し借りの資料）を中継した後、空いたメモリを OS へ返す（docs/ISSUES.md #44）
+Environment=MALLOC_TRIM_THRESHOLD_=1048576
 ExecStartPre=/bin/bash %h/controldeck-node/guard.sh pre
 # -I -S: site・利用者の site-packages を読まない（標準ライブラリだけ・起動が軽い）。
 # モジュールとして import して起動する（スクリプトの直接起動はコンパイルの作業の頁が残り RssAnon が約 8 MB 多い・docs/ISSUES.md #28）。

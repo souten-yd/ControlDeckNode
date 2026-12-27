@@ -87,6 +87,8 @@ install.sh は /etc/os-release の ID が `steamos` なら steamos、それ以�
   ゲートウェイは loopback で `X-Requested-With: ControlDeck` の付いた依頼には鍵を求めない（ControlDeck の `security/localhost.py`。この見出しが無いと 401。代理が付ける）ので上流の鍵は持たない。外への口（鍵・TLS・/health・/status・/diag・/control/*）は今までどおりで、依頼者の Authorization は上流へ渡さない。
   **手元の LLM だけを出す**: ゲートウェイはクラウド（`cloud:` の OpenRouter など）や RunPod へも転送できる。代理は中継する依頼に機密の印（`X-Control-Deck-Confidential: 1`）を付けてゲートウェイにクラウドと RunPod を断らせ、`/v1/models` から `cloud:` を外し、`cloud:` の依頼を 403 `local_only` で断る。司令塔がこのノードを「手元」（trust=home_lan）として守る資料を送っても、ここからクラウドへ出ない。
   `/control/models` は一覧と load（ゲートウェイの `/models/{m}/load`）だけ。登録・消去・解放は 409 `unsupported`（ControlDeck 側で行う）。
+  **0.8.0 以上が要る**: ControlDeck は v0.454 から HTTP/1.0 の要求を手元とみなさない（401）。0.7.2 までの代理は 1.0 で話すので、`server_down` になって `/v1/*` を全部断る。0.8.0 は 1.1 で話す。
+  **Add-on の貸し借り**（`/v1/lend/*`）も通す。待つ要求は 128 本まで・1 回の本文は 8 MiB まで（超えたときの答えは CONTRACT.md 0.1 節）。ゲーム中・使わない設定の間は断るが、取り消しだけは通す。
 - **llama-swap（従来の形）**: 将来、司令塔を Mac mini へ移して推論 PC が API サーバだけになったあと。代理が ROCm か Vulkan の llama.cpp を llama-swap 経由で動かす（取得の手順は `install.sh plan`）。
   ControlDeck のランタイムが GPU を持っている間は使わない（取り合いになる）。
 
@@ -168,6 +170,18 @@ memory: {gpu-headroom-mib: 512}
 
 ## 常駐の作り（芯と必要時起動・メモリ）
 - 芯は 1 本の selectors の輪（受付・TLS・中継・操作の処理の待ち）と見張りの 1 本だけ（接続ごとのスレッドは作らない）。http.server・http.client・dataclasses・pathlib・argparse を読まない（ssl・hashlib は要るときだけ）。起動の後に `gc.freeze()`（閾値は既定のまま＝ため込まない）。
+- **中継のときのメモリ**（2026-12-28・推論 PC の Ubuntu・Python 3.12・TLS あり・controldeck。偽のゲートウェイの前に、本物の代理のプロセスを unit と同じ環境変数で起こした。MB）:
+
+  | 場面 | 0.7.2 と同じ作り | 0.8.0 |
+  |---|---|---|
+  | 静か（RssAnon / VmRSS） | 8.5 / 20.6 | 8.5 / 20.7 |
+  | 待つ要求 128 本（RssAnon / VmRSS） | 10.6 / 22.7 | 10.6 / 22.7 |
+  | 63 MiB の会話の本文 1 つ（最大の VmRSS） | **241** | 88 |
+  | その後（RssAnon / VmRSS） | 40.7 / 52.9 | 13.5 / 25.7 |
+  | 受け取りが進まない相手 128 本（最大の VmRSS） | **162**（溜める量だけを前の 1 MiB にして測定） | 64 |
+
+  太字は unit の `MemoryMax=128M` を超え、本番なら代理が落とされる。0.8.0 は本文から `model` だけを探し（`json.loads` は本文の約 3 倍を使う）、上流へ写さずに渡し、1 本ごとに溜める量を 256 KiB にし、空いたメモリを OS へ返す（unit の `MALLOC_TRIM_THRESHOLD_`。推論の子には渡さない）。
+  待つ要求 1 本は約 17 KB と fd 2 つ。128 本が待つ間の CPU は 0.8%、`/health` は 14 ms。速さは 4 MiB の本文を 4 本同時で 914 MB/s、200 MB の受け取りで 3.2 GB/s（1 台の中。0.7.2 と同じ作りでは 771 MB/s・3.0 GB/s）。
 - 実測（2026-12-19・開発機の Ubuntu の python3.12・TLS あり・子なし）: 芯の常駐 **VmRSS 約 25 MB = RssAnon（代理だけが持つ分）約 12.5 MB ＋ RssFile（libpython・libssl・libcrypto の共有の頁）約 12.5 MB**。スレッド 2 本。
   /status を読んだ後 +0.8 MB、/diag の後も芯は増えない（診断の処理は別のプロセスで約 15 MB・終われば 0）。前の版（http.server・接続ごとのスレッド）は 26.7 MB。
   **ssl を読み込んだあとの実測（2026-12-19）**: 実機（Steam Deck・SteamOS 3.9.5・Python 3.14.6・SteamShine 稼働中）は VmRSS 29.2 MB・RssAnon 15.8 MB。開発機（3.12・子なし）で ssl まわりだけを測った増え分（import のみ・通信なし）:
@@ -320,7 +334,7 @@ curl -sk -H "Authorization: Bearer <鍵>" https://<IP>:8791/v1/models
  "gpu":{"vendor":"amd","busy_percent":37,"vram_used_mb":2048,"vram_total_mb":16384},
  "server":{"state":"stopped|starting|running|stopping","pid":null,"loaded":["a"],"available":["a","b"],
            "slots":{"total":2,"in_use":0},"last_error":null},
- "inflight":0, "switching":null,
+ "inflight":0, "lend":{"inflight":0,"max":128}, "switching":null,
  "switch_cost":{"seconds":60,"hold_seconds":300,"hold_until":1700000300.0}, "time":1700000000.0}
 ```
 - `/health`: 使えるとき 200 `{"status":"ok","busy":false}`、busy のとき 503 `{"status":"busy","busy":true,"reason":...,"game":...}`＋`X-Node-Busy`。`/v1/models` も busy のときは 503。

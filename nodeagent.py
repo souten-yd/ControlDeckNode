@@ -34,7 +34,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gamedetect  # noqa: E402
 
-__version__ = "0.7.2"  # 版の置き場はここ 1 か所（packaging/package.py と Release のタグ v<版> がこれを読む）
+__version__ = "0.8.0"  # 版の置き場はここ 1 か所（packaging/package.py と Release のタグ v<版> がこれを読む）
 def _installed_version() -> str:
     """版のフォルダの VERSION（パッケージが書く。開発用の版 <版>-dev.<時刻> もここ）。無ければ __version__。"""
     try:
@@ -51,7 +51,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # 必要時起動の操作もモジュールとして import して起こす（スクリプトの直接起動より最大の RSS が約 2 MB・起動が約 4 ms 小さい・docs/ISSUES.md #28）。HERE は argv[1]（絶対パス）
 AGENTOPS_CODE = "import sys; sys.path.insert(0, sys.argv[1]); import agentops; sys.exit(agentops.main(sys.argv[2:]))"
 HOP = {"connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "proxy-authorization", "proxy-authenticate", "host",
-       "authorization", "content-length"}
+       "authorization", "content-length", "expect"}      # expect: 本文はもう受け取ってあるので、上流に 100 を言わせない
 # SteamShine（Sunshine）の口は基準（既定 47989）からのずらし（src/network.cpp の map_port）: -5・0・+1・+2・+9・+10・+11・+21。mDNS 5353。
 STEAMSHINE_OFFSETS = (-5, 0, 1, 2, 9, 10, 11, 21)
 STEAMSHINE_BASE = 47989
@@ -62,12 +62,19 @@ CD_LOCAL_HEADER = ("X-Requested-With", "ControlDeck")
 # 手元のノードだけで処理する。ノードを「手元の LLM」として登録した司令塔の守る資料が、この中継からクラウドへ出ないための最後の層。
 CD_CONFIDENTIAL_HEADER = ("X-Control-Deck-Confidential", "1")
 CD_SET_HEADERS = (CD_LOCAL_HEADER, CD_CONFIDENTIAL_HEADER)
-# controldeck の中継で通す口（ControlDeck のゲートウェイ models_mgmt/gateway.py の /v1/*。モデル名は英数字と ._:- だけ）
-CD_PATHS = re.compile(r"/v1/(models(/[A-Za-z0-9][A-Za-z0-9._:-]{0,127}/load)?|status|embeddings|rerank|audio/transcriptions|audio/speech|node|chat/completions)")
+# controldeck の中継で通す口（ControlDeck のゲートウェイ models_mgmt/gateway.py の /v1/*。モデル名は英数字と ._:- だけ）。
+# /v1/lend/* は Add-on の貸し借り（ControlDeck の docs/addon-lending.md）。貸してよい相手・物は ControlDeck が専用の見出しの値で確かめる。
+CD_PATHS = re.compile(r"/v1/(models(/[A-Za-z0-9][A-Za-z0-9._:-]{0,127}/load)?|status|embeddings|rerank|audio/transcriptions|audio/speech|node|chat/completions"
+                      r"|lend(/[A-Za-z0-9][A-Za-z0-9._:-]{0,127}){1,5})")
 OPS_MAX = 2                      # 同時に起こす操作の処理の上限
 HEAD_MAX = 16 * 1024
-BODY_MAX = {"/v1": 64 * 1024 * 1024, "/control": 64 * 1024}
-OUT_HIGH = 1024 * 1024           # 依頼者へ書き切れていない分がこれを超えたら上流の読みを止める（大きなバッファを持たない）
+# 本文の上限。貸し借りの 1 回は 4 MiB まで（ControlDeck の CHUNK_LIMIT）
+BODY_MAX = {"/v1/lend/": 8 * 1024 * 1024, "/v1": 64 * 1024 * 1024, "/control": 64 * 1024}
+BUFFER_MAX = 64 * 1024 * 1024    # 本文を溜めるのは全部の依頼を合わせてここまで（unit の MemoryMax=128M に収める）
+BUFFER_SMALL = 256 * 1024        # これより小さい本文は、溜めている量を問わず受ける
+CONNS_MAX = 256                  # 同時の接続の上限（中継は 1 本で fd を 2 つ使う。systemd の既定の上限 1024 に当てない）
+LEND_MAX = 128                   # 貸し借りの中継の上限。待つ要求（?wait=）がたまっても、推論と /health・/status の分を残す
+OUT_HIGH = 256 * 1024            # 依頼者へ書き切れていない分がこれを超えたら上流の読みを止める（大きなバッファを持たない）
 
 PROFILES = ("steamos", "linux")
 UPSTREAM_MODES = ("llama-swap", "controldeck")
@@ -1048,22 +1055,109 @@ def sd_notify(msg: str) -> bool:
         return False
 
 
-def http_get_raw(port: int, path: str, timeout: float = 2.0, method: str = "GET", extra: str = "") -> tuple[int, bytes]:
-    """127.0.0.1 への小さな HTTP/1.0 の要求（http.client を読み込まない）。(状態, 本文)。extra は足す見出しの行（"K: V\\r\\n"）。"""
+def http_get_raw(port: int, path: str, timeout: float = 2.0, method: str = "GET", extra: str = "", version: str = "1.0") -> tuple[int, bytes]:
+    """127.0.0.1 への小さな HTTP の要求（http.client を読み込まない）。(状態, 本文)。読めない応答は (0, b"")。extra は足す見出しの行（"K: V\\r\\n"）。
+    version は ControlDeck へだけ 1.1（1.0 の要求を手元とみなさない）。llama-swap などは 1.0 のまま（chunked にならない）。"""
     with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
-        s.sendall(f"{method} {path} HTTP/1.0\r\nHost: 127.0.0.1\r\n{extra}Content-Length: 0\r\n\r\n".encode())
+        s.sendall(f"{method} {path} HTTP/{version}\r\nHost: 127.0.0.1\r\nConnection: close\r\n{extra}Content-Length: 0\r\n\r\n".encode())
         buf = bytearray()
         while len(buf) < 4 * 1024 * 1024:
             chunk = s.recv(65536)
             if not chunk:
                 break
             buf += chunk
-    head, _, body = bytes(buf).partition(b"\r\n\r\n")
-    try:
-        code = int(head.split(b" ", 2)[1])
-    except (IndexError, ValueError):
-        code = 0
-    return code, body
+    return gamedetect.http_body(bytes(buf))
+
+
+_JSON_MARK = re.compile(rb'["{}\[\]]')
+_JSON_COLON = re.compile(rb"[ \t\r\n]*:")
+_JSON_OBJECT = re.compile(rb"[ \t\r\n]*\{")
+
+
+def body_model(body):
+    """本文（JSON のオブジェクト）のいちばん外の "model" の値。無い・文字列でない・読めないときは None、2 つあれば後の物（json.loads と同じ）。
+    json.loads は本文の 3 倍のメモリを使い、画像つきの会話（63 MiB で 241 MB）が unit の MemoryMax=128M を超えるので、そこだけを探す。"""
+    if b"\0" in body[:4] or body[:3] == b"\xef\xbb\xbf":      # UTF-16・UTF-32・BOM つき（json.loads は読める）
+        try:
+            return json.loads(body).get("model")
+        except (ValueError, AttributeError):
+            return None
+    if _JSON_OBJECT.match(body) is None:          # 音声の multipart など。中を探さない
+        return None
+    i, depth, key, model = 0, 0, b"", None
+    while True:
+        m = _JSON_MARK.search(body, i)
+        if m is None:
+            return model
+        i = m.end()
+        if m[0] != b'"':
+            depth += 1 if m[0] in b"{[" else -1
+            continue
+        start = i
+        while True:            # 文字列の終わり（前に続く \ が偶数個の "）
+            i = body.find(b'"', i) + 1
+            if not i:
+                return None
+            n = i - 2
+            while body[n] == 0x5C:
+                n -= 1
+            if (i - n) % 2 == 0:
+                break
+        if depth != 1:
+            continue
+        is_key = _JSON_COLON.match(body, i) is not None
+        if not is_key and key != b"model":
+            continue
+        text = bytes(body[start:i - 1])
+        if b"\\" in text:
+            try:
+                text = json.loads(b'"' + text + b'"').encode("utf-8", "replace")
+            except ValueError:
+                return None
+        if is_key:
+            key = text
+            if key == b"model":
+                model = None
+        else:
+            key, model = b"", text.decode("utf-8", "replace")
+
+
+class Chunks:
+    """通っていく chunked の本文の、いまの位置。中身は変えない（途中で止めるとき、切れ目でなら知らせを足せる・終わりが分かる）。"""
+
+    __slots__ = ("left", "line", "last", "done")
+
+    def __init__(self) -> None:
+        self.left, self.line, self.last, self.done = 0, b"", False, False      # 塊の残り（後ろの CRLF を含む）・読みかけの行・大きさ 0 の塊を見た
+
+    def between(self) -> bool:
+        return not (self.left or self.line or self.last)
+
+    def feed(self, data: bytes) -> bytes:
+        """data だけ進み、ほどいた中身を返す。形が違えば ValueError。"""
+        i, out = 0, []
+        while i < len(data) and not self.done:
+            if self.left:
+                part = data[i:i + self.left]
+                out.append(part[:max(0, self.left - 2)])
+                self.left -= len(part)
+                i += len(part)
+                continue
+            j = data.find(b"\n", i)
+            self.line += data[i:] if j < 0 else data[i:j]
+            if len(self.line) > HEAD_MAX:
+                raise ValueError("chunk")
+            if j < 0:
+                break
+            line, self.line, i = self.line.strip(), b"", j + 1
+            if self.last:
+                self.done = not line          # 大きさ 0 の塊の後ろは、空の行まで（trailer）
+            else:
+                size = int(line.split(b";")[0], 16)
+                if size < 0:
+                    raise ValueError("chunk")
+                self.left, self.last = size + 2 if size else 0, not size
+        return b"".join(out)
 
 
 class Aborted(Exception):
@@ -1071,7 +1165,8 @@ class Aborted(Exception):
 
 
 class Inflight:
-    """走っている依頼の登録。abort_all は印を付けて輪を起こす（上流を切るのは輪の仕事）。"""
+    """走っている依頼の登録。kind は infer（推論）・lend（貸し借り）・cancel（貸し借りの取り消し）。
+    abort_all は印を付けて輪を起こす（上流を切るのは輪の仕事）。取り消しは、止めるための物なので切らない。"""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -1079,10 +1174,10 @@ class Inflight:
         self._n = 0
         self.wake = lambda: None
 
-    def add(self, conn) -> int:
+    def add(self, conn, kind: str = "infer") -> int:
         with self._lock:
             self._n += 1
-            self._items[self._n] = {"conn": conn, "aborted": None}
+            self._items[self._n] = {"conn": conn, "aborted": None, "kind": kind}
             return self._n
 
     def remove(self, token: int) -> None:
@@ -1094,13 +1189,13 @@ class Inflight:
             item = self._items.get(token)
             return item["aborted"] if item else None
 
-    def count(self) -> int:
+    def count(self, kind: str = "") -> int:
         with self._lock:
-            return len(self._items)
+            return sum(1 for it in self._items.values() if not kind or it["kind"] == kind)
 
     def abort_all(self, reason: str) -> int:
         with self._lock:
-            items = list(self._items.values())
+            items = [it for it in self._items.values() if it["kind"] != "cancel"]
             for it in items:
                 it["aborted"] = reason
         if items:
@@ -1204,7 +1299,7 @@ class Supervisor:
     def _http_get(self, path: str, timeout: float = 2.0):
         if self.cd:      # path はゲートウェイの前置きからの相対（/status・/models）
             port, base = upstream_target(self.cfg)
-            return http_get_raw(port, base + path, timeout, extra=f"{CD_LOCAL_HEADER[0]}: {CD_LOCAL_HEADER[1]}\r\n")
+            return http_get_raw(port, base + path, timeout, extra=f"{CD_LOCAL_HEADER[0]}: {CD_LOCAL_HEADER[1]}\r\n", version="1.1")
         return http_get_raw(self.cfg["swap"]["port"], path, timeout)
 
     def http_get_post(self, path: str) -> None:
@@ -1214,6 +1309,7 @@ class Supervisor:
 
     def _tick_gateway(self, now: float) -> None:
         """controldeck: ゲートウェイの /status が読めれば running。読めない回数が限度を超えたら server_down（起こし直しはしない＝ControlDeck のもの）。"""
+        code = 0
         try:
             code, body = self.http_get("/status", float(self.cfg["upstream"].get("probe_timeout_s", 2.0)))
             data = json.loads(body) if code == 200 else None
@@ -1226,7 +1322,8 @@ class Supervisor:
             self.child_fail += 1
             if self.child_fail >= self.cfg["child"]["health_fail_limit"]:
                 self.server_state, self.loaded = "stopped", ()
-                self.last_error = "ControlDeck のゲートウェイの /v1/status が読めません"
+                self.last_error = "ControlDeck のゲートウェイの /v1/status が読めません" + (
+                    "（HTTP 401。代理が手元とみなされていません。ControlDeck と代理の版を確かめてください）" if code == 401 else f"（HTTP {code}）" if code else "")
         if self._ticks % 5 == 1 and self.server_state == "running":
             try:
                 code, body = self.http_get("/models", 2.0)
@@ -1243,7 +1340,7 @@ class Supervisor:
         try:
             port, base = upstream_target(self.cfg)
             http_get_raw(port, f"{base}/models/{model}/load", float(self.cfg["start_timeout"]), method="POST",
-                         extra=f"{CD_LOCAL_HEADER[0]}: {CD_LOCAL_HEADER[1]}\r\n")
+                         extra=f"{CD_LOCAL_HEADER[0]}: {CD_LOCAL_HEADER[1]}\r\n", version="1.1")
         except (OSError, ValueError):
             pass
         finally:
@@ -1254,6 +1351,7 @@ class Supervisor:
             return self._popen(cmd, **kw)
         import subprocess
 
+        kw.setdefault("env", {k: v for k, v in os.environ.items() if k != "MALLOC_TRIM_THRESHOLD_"})     # 代理のための設定（install.sh の unit）を推論の子へ渡さない
         return subprocess.Popen(cmd, **kw)
 
     def _build_cmd(self) -> list[str]:
@@ -1968,6 +2066,7 @@ class Supervisor:
             "switch_cost": {"seconds": sw["switch_cost_seconds"], "hold_seconds": sw["hold_seconds"],
                             "hold_until": hold_until if hold_until and hold_until > now else None},
             "inflight": self.inflight.count(),
+            "lend": {"inflight": self.inflight.count("lend"), "max": LEND_MAX} if self.cd else None,      # null = 後ろに ControlDeck が無く、貸せない
             "fetch": self.fetch_status(),
             "ops": ops_enabled(self.cfg),
             "time": now,
@@ -2066,7 +2165,7 @@ def busy_body(sup: Supervisor) -> dict:
 class Conn:
     __slots__ = ("sock", "peer", "state", "inbuf", "out", "method", "target", "path", "query", "headers", "need", "body", "file",
                  "deadline", "up", "up_out", "token", "started", "close_after", "switching", "op", "op_buf", "op_deadline", "op_name",
-                 "paused", "client", "cid", "op_extra")
+                 "paused", "client", "cid", "op_extra", "old", "up_head", "sse", "chunks")
 
     def __init__(self, sock, peer: str, tls: bool) -> None:
         self.sock, self.peer = sock, peer
@@ -2091,6 +2190,10 @@ class Conn:
         self.paused = False
         self.client: dict | None = None
         self.cid = ""
+        self.old = False                         # 依頼者が HTTP/1.0（chunked を読めないので、ほどいて渡す）
+        self.up_head: bytearray | None = bytearray()     # 上流の応答の頭（揃うまで）。揃ったら None
+        self.sse = False
+        self.chunks: Chunks | None = None        # 上流の応答が chunked のとき
         self.op_extra: tuple | None = None       # (ペアの応答の本体, 見出し)。操作の結果を network として足して返す
 
 
@@ -2254,6 +2357,9 @@ class AgentServer:
                 return
             if self.peer_nets and not peer_allowed(str(addr[0]) if addr else "", self.peer_nets):
                 self._reject_peer(sock, str(addr[0]) if addr else "")   # 握手の前に閉じる（鍵の総当たりも受けない）
+                continue
+            if len(self.conns) >= CONNS_MAX:       # 溜めて待たせず、すぐ閉じる（相手はつなぎ直せる）
+                sock.close()
                 continue
             sock.setblocking(False)
             tls = self.ssl_ctx is not None
@@ -2627,7 +2733,10 @@ class AgentServer:
             c.inbuf = bytearray()
             lines = head.decode("latin-1").split("\r\n")
             try:
-                c.method, c.target, _ = lines[0].split(" ", 2)
+                if any(ch in line for line in lines for ch in "\r\n\0"):       # 単独の改行を上流が行の終わりと読むと、見出しや別の要求を差し込める
+                    raise ValueError
+                c.method, c.target, version = lines[0].split(" ", 2)
+                c.old = version == "HTTP/1.0"
             except ValueError:
                 self._respond(c, 400, {"error": {"message": "要求の形が正しくありません", "type": "bad_request"}})
                 return
@@ -2648,12 +2757,16 @@ class AgentServer:
             if c.need < 0 or c.need > cap:
                 self._respond(c, 413, {"error": {"message": "本文が大きすぎます", "type": "bad_request"}})
                 return
+            if c.need > BUFFER_SMALL and c.need + sum(x.need for x in self.conns if x.file is None and (x.state == "body" or x.up_out)) > BUFFER_MAX:
+                return self._relay_full(c)
             if c.path == "/control/update" and c.method == "POST":
                 if not self._open_upload(c):
                     return
             c.state = "body"
             data = rest
         if c.state == "body":
+            if c.client is not None:           # 遅い回線の大きい本文を、届いている間は切らない（鍵を確かめた相手だけ）
+                c.deadline = time.monotonic() + 30
             if c.file is not None:
                 take = data[:c.need]
                 try:
@@ -2708,20 +2821,26 @@ class AgentServer:
             return int(self.cfg["remote_ops"]["max_package_mb"]) * 1024 * 1024
         if c.path.startswith("/pair"):
             return PAIR_BODY_MAX
-        return BODY_MAX["/v1"] if c.path.startswith("/v1") else BODY_MAX["/control"]
+        return next((cap for start, cap in BODY_MAX.items() if c.path.startswith(start)), BODY_MAX["/control"])
 
     def _respond(self, c: Conn, code: int, obj: dict, extra: dict | None = None) -> None:
         body = json.dumps(obj, ensure_ascii=False).encode()
         head = [f"HTTP/1.1 {code} {REASONS.get(code, 'OK')}", "Content-Type: application/json; charset=utf-8",
                 f"Content-Length: {len(body)}", "Connection: close", f"Server: controldeck-node/{VERSION}"]
         head += [f"{k}: {v}" for k, v in (extra or {}).items()]
-        c.out += ("\r\n".join(head) + "\r\n\r\n").encode() + body
+        c.out += ("\r\n".join(head) + "\r\n\r\n").encode() + (body if c.method != "HEAD" else b"")
         c.state, c.close_after = "done", True
+        c.deadline = max(c.deadline, time.monotonic() + 30)      # 長くかかった操作の答えを、書く前に閉じない
         self._set(c.sock, ("client", c), False, True)
 
     def _busy_503(self, c: Conn) -> None:
         body = busy_body(self.sup)
         self._respond(c, 503, body, {"X-Node-Busy": body["error"]["code"] or "busy", "Retry-After": "30"})
+
+    def _relay_full(self, c: Conn) -> None:
+        """中継か本文の置き場がいっぱい。使えない状態（X-Node-Busy）ではないので、待てば通る 503 で返す。"""
+        self._respond(c, 503, {"error": {"message": "この機械の中継がいっぱいです。少し待ってから、もう一度頼んでください", "type": "busy", "code": "relay_full"}},
+                      {"Retry-After": "2"})
 
     def _close(self, c: Conn) -> None:
         if c.up is not None:
@@ -2840,7 +2959,8 @@ class AgentServer:
         if reason == "gaming" and not force:
             return self._refuse(c, "power", "ゲーム中です（force で強行。Steam の抑止で断られることがあります）", 409, "gaming")
         if sup.inflight.count() and not force:
-            return self._refuse(c, "power", f"推論が {sup.inflight.count()} 件走っています（force で中断して強行）", 409, "inference_running")
+            lent = sup.inflight.count("lend")
+            return self._refuse(c, "power", f"推論が {sup.inflight.count() - lent} 件・貸し借りの通信が {lent} 件走っています（force で中断して強行）", 409, "inference_running")
         if sup.pending_power or sup.power_until > sup.clock():
             return self._refuse(c, "power", "電源の操作を受け付け済みです", 409, "in_progress")
         sup.power_until = sup.clock() + 120
@@ -3055,18 +3175,21 @@ class AgentServer:
     # ---- 中継
     def _proxy(self, c: Conn) -> None:
         sup, cfg = self.sup, self.cfg
+        lend = c.path.startswith("/v1/lend/")
+        cancel = lend and c.method == "POST" and c.path.endswith("/cancel")
+        if lend and not sup.cd:       # llama-swap へ流さず、貸せない機械だと分かる形で断る（形は ControlDeck の docs/addon-lending.md）
+            return self._respond(c, 404, {"detail": {"code": "lend_unsupported", "message": "この機械には AONEXIS が無いので、使えるのは LLM だけです"}})
         if sup.cd and not (CD_PATHS.fullmatch(c.path) and (c.method, c.path) not in (("POST", "/v1/models"), ("GET", "/v1/chat/completions"))):
             # ゲートウェイは loopback から鍵が要らないので、中継するのは決まった口だけ（.. や %2e で別の道へ出さない）
             audit(cfg, c.path, "denied", c.peer, reason="cd_path")
             return self._respond(c, 404, {"error": {"message": "この機械が中継する口ではありません", "type": "not_found"}})
-        if sup.busy()[0]:
+        busy, reason = sup.busy()
+        # ゲーム中・使わない設定でも、取り消しは通す（上流は止めないので、頼んだ側が止められないとゲームの間も GPU を使い続ける）
+        if busy and not (cancel and reason in ("gaming", "streaming", "manual")):
             return self._busy_503(c)
-        model = None
-        if c.body:
-            try:
-                model = json.loads(bytes(c.body)).get("model")
-            except (ValueError, AttributeError):
-                model = None
+        if lend and not cancel and sup.inflight.count("lend") >= LEND_MAX:
+            return self._relay_full(c)
+        model = body_model(c.body) if c.body and not lend else None       # 貸し借りの本文は資料のバイト列のことがあり、model も無い
         if sup.cd and isinstance(model, str) and model.startswith("cloud:"):
             # このノードは手元の LLM として登録される。ゲートウェイ越しにクラウドへ出す道を開けない（機密の印と二重の守り）
             audit(cfg, c.path, "denied", c.peer, reason="cloud_model", model=model[:120])
@@ -3090,15 +3213,16 @@ class AgentServer:
         except OSError:
             return self._busy_503(c)   # 上流に届かない（止まった直後）。開始前なのでゲートウェイは次へ回せる
         up.setblocking(False)
-        hdrs = [f"{c.method} {target} HTTP/1.0", f"Host: 127.0.0.1:{port}", "Connection: close"]
+        # ControlDeck は 1.0 の要求を手元とみなさない（security/localhost.py）。llama-swap は 1.0 のまま（応答が chunked にならず、そのまま流せている）
+        hdrs = [f"{c.method} {target} HTTP/{'1.1' if sup.cd else '1.0'}", f"Host: 127.0.0.1:{port}", "Connection: close"]
         own = {k.lower() for k, _ in CD_SET_HEADERS} if sup.cd else set()
         hdrs += [f"{k}: {v}" for k, v in c.headers.items() if k not in HOP and k not in own]
         if sup.cd:
             hdrs += [f"{k}: {v}" for k, v in CD_SET_HEADERS]
         hdrs.append(f"Content-Length: {len(c.body)}")
-        c.up, c.up_out = up, ("\r\n".join(hdrs) + "\r\n\r\n").encode() + bytes(c.body)
-        c.body = bytearray()
-        c.token = sup.inflight.add(c)
+        c.body[:0] = ("\r\n".join(hdrs) + "\r\n\r\n").encode("latin-1")
+        c.up, c.up_out, c.body = up, memoryview(c.body), bytearray()          # 大きい本文を写さない
+        c.token = sup.inflight.add(c, "cancel" if cancel else "lend" if lend else "infer")
         if c.switching:
             sup.waiting_for[c.token] = model
         c.state = "proxy"
@@ -3116,7 +3240,7 @@ class AgentServer:
                 n = 0
             except OSError:
                 return self._up_failed(c)
-            c.up_out = c.up_out[n:]
+            c.up_out = c.up_out[n:] or b""       # 送り終えたら本文を手放す（応答は長いことがある）
         if mask & selectors.EVENT_READ:
             try:
                 data = c.up.recv(65536)
@@ -3127,19 +3251,54 @@ class AgentServer:
             if data == b"\0skip":
                 pass
             elif not data:
-                return self._up_done(c)
+                return self._up_done(c) if c.started else self._up_failed(c)       # 頭も届かずに閉じられたら、黙って切らずに理由を返す
             else:
-                if not c.started:
-                    c.started = True
-                    self.sup.waiting_for.pop(c.token, None)
-                c.out += data
+                try:
+                    c.out += self._from_upstream(c, data)
+                except ValueError:
+                    return self._up_failed(c)
                 c.deadline = time.monotonic() + self.cfg["upstream_timeout"]
+                if c.chunks is not None and c.chunks.done:
+                    return self._up_done(c)
                 if len(c.out) > OUT_HIGH:
                     c.paused = True
         if c.up is not None:
             self._set(c.up, ("up", c), not c.paused, bool(c.up_out))
         if c.sock is not None:
             self._set(c.sock, ("client", c), True, bool(c.out))
+
+    def _from_upstream(self, c: Conn, data: bytes) -> bytes:
+        """上流から届いた分を、依頼者へ渡す形で返す（頭が揃うまでは空）。中身は変えない。HTTP/1.0 の依頼者にだけ chunked をほどく。形が違えば ValueError。"""
+        top = b""
+        while c.up_head is not None:
+            c.up_head += data
+            head, end, data = bytes(c.up_head).partition(b"\r\n\r\n")
+            code = head[9:12]
+            if len(head) > 4 * HEAD_MAX or end and not (head.startswith(b"HTTP/1.") and code.isdigit()):
+                raise ValueError("head")
+            if not end:
+                return b""
+            if code.startswith(b"1"):          # 途中の知らせ（1xx）は渡さず、本当の答えを待つ
+                c.up_head = bytearray()
+                continue
+            c.up_head, c.started = None, True
+            self.sup.waiting_for.pop(c.token, None)
+            top = self._answer_head(c, code, head)
+        if c.chunks is not None:
+            plain = c.chunks.feed(data)
+            data = plain if c.old else data
+        return top + data
+
+    def _answer_head(self, c: Conn, code: bytes, head: bytes) -> bytes:
+        """応答の頭から、途中で止めるときに要る事（SSE か・chunked か）を読み、依頼者へ渡す頭を返す。"""
+        first, *lines = head.split(b"\r\n")
+        fields = [(line.partition(b":")[0].strip().lower(), line) for line in lines]
+        c.sse = any(k == b"content-type" and b"text/event-stream" in line.lower() for k, line in fields)
+        if any(k == b"transfer-encoding" and b"chunked" in line.lower() for k, line in fields) and c.method != "HEAD" and code not in (b"204", b"304"):
+            c.chunks = Chunks()
+            drop = {b"content-length"} | ({b"transfer-encoding", b"trailer"} if c.old else set())      # 長さと chunked の両方がある応答は、読み方が分かれるので長さを捨てる
+            lines = [line for k, line in fields if k not in drop]
+        return b"\r\n".join([first, *lines]) + b"\r\n\r\n"
 
     def _up_failed(self, c: Conn) -> None:
         reason = self.sup.inflight.aborted(c.token)
@@ -3163,8 +3322,12 @@ class AgentServer:
             self.sup.inflight.remove(c.token)
             self.sup.waiting_for.pop(c.token, None)
             c.token = 0
-        if reason and c.started:
-            c.out += abort_event(reason)
+        if reason and c.sse:           # 知らせを足せるのは SSE だけ（ほかは中身が壊れる。切れたことは、長さか終わりの塊が足りないので分かる）
+            ev = abort_event(reason)
+            if c.chunks is None or c.old:
+                c.out += ev
+            elif c.chunks.between():
+                c.out += b"%x\r\n%b\r\n0\r\n\r\n" % (len(ev), ev)
         c.state, c.close_after = "done", True
         if c.sock is not None:
             self._set(c.sock, ("client", c), False, True) if c.out else self._close(c)

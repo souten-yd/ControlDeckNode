@@ -22,8 +22,8 @@ from .helpers import KEY, AGENT_DIR, AgentCase, ServedCase, make_cfg, make_fakeb
 
 
 class Gateway(http.server.BaseHTTPRequestHandler):
-    """偽の ControlDeck のゲートウェイ。受けた (method, path, headers, body) を記録する。"""
-    protocol_version = "HTTP/1.0"
+    """偽の ControlDeck のゲートウェイ。受けた (method, path, headers, body) を記録する。本物と同じく 1.1 で話し、流す応答は chunked。"""
+    protocol_version = "HTTP/1.1"
     log: list = []
     release = threading.Event()
 
@@ -36,18 +36,23 @@ class Gateway(http.server.BaseHTTPRequestHandler):
         Gateway.log.append((self.command, self.path, dict(self.headers), body))
         return body
 
-    def _json(self, obj):
-        self.send_response(200)
+    def _json(self, obj, code=200):
+        data = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(json.dumps(obj).encode())
+        self.wfile.write(data)
+
+    def _chunk(self, data):
+        self.wfile.write(b"%x\r\n%b\r\n" % (len(data), data))
+        self.wfile.flush()
 
     def _local_ok(self):
-        """本物のゲートウェイと同じく、loopback でも X-Requested-With: ControlDeck が無ければ 401（2026-12-19 実機で見落とした点）。"""
-        if self.headers.get("X-Requested-With") == "ControlDeck":
+        """本物のゲートウェイと同じく、loopback でも X-Requested-With: ControlDeck が無い要求（2026-12-19 実機で見落とした点）と、
+        HTTP/1.0 の要求（ControlDeck v0.454〜の security/localhost.py。2026-12-28）は 401。"""
+        if self.headers.get("X-Requested-With") == "ControlDeck" and self.request_version != "HTTP/1.0":
             return True
-        self.send_response(401)
-        self.end_headers()
-        self.wfile.write(b'{"detail":"bad key"}')
+        self._json({"detail": "bad key"}, 401)
         return False
 
     def do_GET(self):
@@ -60,6 +65,11 @@ class Gateway(http.server.BaseHTTPRequestHandler):
             return self._json({"object": "list", "data": [{"id": "qwen"}, {"id": "gemma"}, {"id": "cloud:openrouter/x/y"}]})
         self._json({"ok": 1})
 
+    def do_PUT(self):
+        n = len(self._rec())
+        if self._local_ok():
+            self._json({"received": n})
+
     def do_POST(self):
         self._rec()
         if not self._local_ok():
@@ -68,12 +78,13 @@ class Gateway(http.server.BaseHTTPRequestHandler):
             return self._json({"ok": True})
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
         try:
-            self.wfile.write(b'data: {"t":"first"}\n\n')
-            self.wfile.flush()
+            self._chunk(b'data: {"t":"first"}\n\n')
             Gateway.release.wait(10)
-            self.wfile.write(b'data: {"t":"late"}\n\n')
+            self._chunk(b'data: {"t":"late"}\n\n')
+            self._chunk(b"")
         except OSError:
             pass
 
@@ -183,8 +194,9 @@ class ControlDeckUpstreamTests(CdCase):
                   headers={"Authorization": f"Bearer {KEY}"})
         r = c.getresponse()
         self.assertEqual(r.status, 200)
-        self.assertIn(b"first", r.fp.readline())
+        self.assertIn(b"first", r.readline())
         Gateway.release.set()
+        self.assertIn(b"late", r.read())
         c.close()
 
     def test_only_gateway_paths_are_relayed(self):
@@ -196,6 +208,24 @@ class ControlDeckUpstreamTests(CdCase):
         self.assertEqual(len(Gateway.log), n)
         self.assertEqual(self.req("POST", "/v1/models/gemma/load", {})[0], 200)
         self.assertEqual(Gateway.log[-1][1], BASE + "/models/gemma/load")
+
+    def test_lending_paths_are_relayed_as_they_are(self):
+        """目的: Add-on の貸し借り（/v1/lend/*）を、本文（JSON でないバイト列）・問い合わせ・専用の見出しごとゲートウェイへ渡す。依頼者の鍵は渡さず、道を外す名前は 404。
+        根拠: 2026-12-27 利用者「MediaForge や SonicForge は推論 PC で実行し、成果物は司令塔へ渡す」。"""
+        body = b"[" * 200_000 + b"\xff\x00"          # JSON として読むと壊れる・深すぎる中身
+        status, _h, raw = self.req("PUT", "/v1/lend/uploads/u1?offset=4194304", raw=body, headers={"X-Control-Deck-Lend": "s"})
+        self.assertEqual((status, json.loads(raw)["received"]), (200, len(body)))
+        method, path, headers, got = Gateway.log[-1]
+        headers = {k.lower(): v for k, v in headers.items()}          # 見出しの名前は小文字で渡る
+        self.assertEqual((method, path, got), ("PUT", "/api/v1/llm/v1/lend/uploads/u1?offset=4194304", body))
+        self.assertEqual(headers.get("x-control-deck-lend"), "s")
+        self.assertNotIn("authorization", headers)
+        self.assertEqual(headers.get("x-control-deck-confidential"), "1")
+        self.req("GET", "/v1/lend/assets/media-forge/asset_1", headers={"Range": "bytes=10-"})
+        self.assertEqual(Gateway.log[-1][1], "/api/v1/llm/v1/lend/assets/media-forge/asset_1")
+        self.assertEqual({k.lower(): v for k, v in Gateway.log[-1][2].items()}.get("range"), "bytes=10-")
+        for bad in ("/v1/lend", "/v1/lend/", "/v1/lend/../node", "/v1/lend/%2e%2e/x", "/v1/lend/a//b", "/v1/lend/a/b/c/d/e/f"):
+            self.assertEqual(self.req("GET", bad)[0], 404, bad)
 
     def test_status_reports_upstream_and_gateway_down(self):
         """目的: /status に上流の種類と健康が出て、loaded・available はゲートウェイから。ゲートウェイが読めない回数が限度を超えたら server_down で断る。

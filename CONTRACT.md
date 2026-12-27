@@ -11,13 +11,30 @@
   linux は既定でゲームの検出（`game.enabled`）と SteamShine の検出（`steamshine.enabled`）が切（設定で入にできる）。切のとき busy の `gaming`・`streaming` は起きない。
 - `kind`（`/status` の `node.kind`。自由な文字列で ControlDeck は表示と判断の材料にする）: `steamos-vulkan`・`steamos-rocm`・`linux-rocm`（/opt/rocm のある AMD）・`linux-vulkan`・`linux-cuda`。
 - `upstream.mode`（`/status` の `upstream.mode`・`upstream.healthy`）: `llama-swap`（既定。代理が llama-swap と llama-server を起こす）か `controldeck`。
-  `controldeck` は代理が子を起こさず、`/v1/*` の決まった口（`/v1/models`・`/v1/models/{m}/load`・`/v1/status`・`/v1/embeddings`・`/v1/rerank`・`/v1/audio/transcriptions`・`/v1/audio/speech`・`/v1/node`・`/v1/chat/completions`）だけを
+  `controldeck` は代理が子を起こさず、`/v1/*` の決まった口（`/v1/models`・`/v1/models/{m}/load`・`/v1/status`・`/v1/embeddings`・`/v1/rerank`・`/v1/audio/transcriptions`・`/v1/audio/speech`・`/v1/node`・`/v1/chat/completions`・`/v1/lend/*`）だけを
   同じ機械の ControlDeck のゲートウェイ（`upstream.url`。既定 `http://127.0.0.1:8765/api/v1/llm/v1`。loopback の http だけ）へそのまま中継する（SSE も流す）。
   上流の鍵は持たない。ゲートウェイは loopback でも `X-Requested-With: ControlDeck` が無ければ鍵を求める（ControlDeck の security/localhost.py）ので、代理が自分で付ける。依頼者の `Authorization` は上流へ渡さない。知らない口は 404。
   **手元の LLM だけ**: 中継する依頼には全部 `X-Control-Deck-Confidential: 1` を付ける（依頼者が送った同名の見出しは捨てる）。ゲートウェイはこの印があると `cloud:` と RunPod へ出さず、手元のノードだけで処理する。
   さらに `/v1/models` は代理が `cloud:` を外した一覧を返し、`model` が `cloud:` で始まる依頼は上流へ送らずに 403 `{"error":{"type":"refused","code":"local_only"}}` で断る（このノードを手元の LLM として登録した司令塔の守る資料をクラウドへ出さない）。
+  `/v1/lend/*` は Add-on の貸し借り（ControlDeck の `docs/addon-lending.md`）。GET・POST・PUT と、`Range`・`X-Control-Deck-Lend` などの見出し・問い合わせの文字列をそのまま渡し、中身は見ない。誰に何を貸すかは ControlDeck が確かめる。
+  **上流とは HTTP/1.1 と `Connection: close` で話す**（0.8.0〜。ControlDeck は HTTP/1.0 の要求を手元とみなさず、鍵を求めて 401 を返す）。応答はバイト列のまま渡すので、流す応答は chunked で届く
+  （依頼者が HTTP/1.0 のときだけ、ほどいて渡す）。途中で切れた応答は、終わりの塊が無いか長さが足りないまま閉じるので、受け取る側に分かる。上流が答えずに閉じたら 502（`type` は `bad_gateway`）。llama-swap へは今までどおり HTTP/1.0。
   `upstream.healthy` はゲートウェイの `/v1/status` が読めるか（読めない回数が限度を超えると busy `server_down`）。`server.loaded` はそこの `loaded`、`server.available` は `/v1/models` から `cloud:` を外した物。
   ゲーム・配信・電源・手動で busy になっても上流（ControlDeck のランタイム）は止めない（新しい依頼を断り、走っている依頼を切るだけ）。
+  例外は貸し借りの取り消し（`POST /v1/lend/…/cancel`）で、`gaming`・`streaming`・`manual` の間も上流へ通す（0.8.0〜。止めるための依頼で、通さないと、貸した仕事がゲームの間も GPU を使い続ける）。
+
+### 0.1 中継の上限（0.8.0〜）
+| 物 | 上限 | 超えたとき |
+|---|---|---|
+| `/v1/lend/*` の同時の中継（待つ要求 `?wait=` も 1 本と数える。取り消しは数えない） | 128 | 503 `relay_full` |
+| `/v1/lend/*` の 1 回の本文 | 8 MiB（ControlDeck は 4 MiB ずつ送る） | 413 |
+| `/v1/*` のほかの 1 回の本文 | 64 MiB | 413 |
+| 溜めている本文の合計（256 KiB までの本文は、合計を問わず受ける） | 64 MiB | 503 `relay_full` |
+| 同時の接続（全部の口） | 256 | すぐ閉じる |
+
+- `relay_full` は `{"error":{"message","type":"busy","code":"relay_full"}}` と `Retry-After: 2`。**使えない状態ではないので `X-Node-Busy` は付けない**（少し待てば通る。別のノードへ回す理由にはしない）。
+- 鍵を確かめた依頼の本文は、30 秒より長くかかっても、届いている間は切らない（30 秒何も届かなければ切る）。
+- `upstream.mode=llama-swap` の機械は貸せない: `/v1/lend/*` は llama-swap へ流さず 404 `{"detail":{"code":"lend_unsupported","message"}}`（貸し借りの約束の形）。
 
 ## 1. つなぎ方（ペア）
 - 口は 1 つ（既定 `8791`。SteamShine の口 47984・47989〜47991・47998〜48000・48010 と mDNS 5353 は使わない。SteamShine の `port` を変えていればその基準からずらした口）。
@@ -77,7 +94,7 @@
 | `GET /health` | 使えるとき 200 `{"status":"ok","busy":false}`。busy のとき 503 `{"status":"busy","busy":true,"reason":...,"game":...}`＋`X-Node-Busy: <reason>` |
 | `GET /status` | 下の形（`schema: "controldeck-node/1"`） |
 | `GET /v1/models` | 置いてある全部（`loaded` の印つき）。busy のときは 503 |
-| `* /v1/*` | 手元の llama-swap へ中継。busy のとき 503 `{"error":{"type":"node_busy","code":<reason>},"status":{...}}`＋`X-Node-Busy`。切り替え直後の別のモデルは 503 `busy_switching`。ストリームの途中で止めたときは `data: {"error":{"type":"node_busy","code":<reason>}}` を流して閉じる |
+| `* /v1/*` | 手元の llama-swap へ中継。busy のとき 503 `{"error":{"type":"node_busy","code":<reason>},"status":{...}}`＋`X-Node-Busy`。切り替え直後の別のモデルは 503 `busy_switching`。ストリームの途中で止めたときは `data: {"error":{"type":"node_busy","code":<reason>}}` を流して閉じる（`text/event-stream` の応答だけ。chunked なら塊の形で。ファイルなどほかの応答には何も足さず、足りないまま閉じる。0.8.0〜） |
 | `GET /control/events?after=<ts>` | 出来事（3 節）。`{"events":[...],"version":...}`。最大 100 件 |
 | `POST /control/disable`・`/control/enable` | 手動の「使わない」 |
 
@@ -90,8 +107,10 @@
  "server":{"state":"running","pid":4242,"loaded":["qwen-14b"],"available":["qwen-14b","gemma-12b"],
            "slots":{"total":2,"in_use":0},"model_slots":{"qwen-14b":2,"gemma-12b":2},"missing":[],"last_error":null},
  "switching":null, "switch_cost":{"seconds":60,"hold_seconds":300,"hold_until":null},
- "inflight":0, "ops":["diag","events","power","update","rollback","logs","models"], "time":1700000000.0}
+ "inflight":0, "lend":null, "ops":["diag","events","power","update","rollback","logs","models"], "time":1700000000.0}
 ```
+`inflight` は走っている中継の全部（推論と貸し借り）。`lend`（0.8.0〜）は貸し借りの分 `{"inflight","max"}`で、後ろに ControlDeck の無い機械（貸せない）では null。
+どちらの中継も、続いている間は電源と更新を 409 `inference_running` で断る（force は除く）。長い受け渡しや待つ要求の間に、自動の眠りで切れない。
 `reason` は `gaming`（Steam の reaper SteamLaunch）・`streaming`（SteamShine の配信）・`power`（電源の操作中）・`manual`・`loading`・`server_down`（部品はあるのに推論サーバが動いていない）・`not_installed`（部品が置かれていない）。
 `not_installed` のとき `server.state` も `not_installed`、`server.missing` に足りない部品（`llama-swap`・`llama-server`・`models`）。代理は部品が揃うまで推論の子の起動を試みず、10 秒に 1 回の確認で揃ったら起動する。
 モデルが 0 個でも芯は起動する（無いことは `/diag` の `warnings` と `not_installed`）。
