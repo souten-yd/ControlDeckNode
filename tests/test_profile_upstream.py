@@ -22,8 +22,8 @@ from .helpers import KEY, AGENT_DIR, AgentCase, ServedCase, make_cfg, make_fakeb
 
 
 class Gateway(http.server.BaseHTTPRequestHandler):
-    """偽の ControlDeck のゲートウェイ。受けた (method, path, headers, body) を記録する。"""
-    protocol_version = "HTTP/1.0"
+    """偽の ControlDeck のゲートウェイ。受けた (method, path, headers, body) を記録する。本物と同じく 1.1 で話し、流す応答は chunked。"""
+    protocol_version = "HTTP/1.1"
     log: list = []
     release = threading.Event()
 
@@ -36,18 +36,23 @@ class Gateway(http.server.BaseHTTPRequestHandler):
         Gateway.log.append((self.command, self.path, dict(self.headers), body))
         return body
 
-    def _json(self, obj):
-        self.send_response(200)
+    def _json(self, obj, code=200):
+        data = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(json.dumps(obj).encode())
+        self.wfile.write(data)
+
+    def _chunk(self, data):
+        self.wfile.write(b"%x\r\n%b\r\n" % (len(data), data))
+        self.wfile.flush()
 
     def _local_ok(self):
-        """本物のゲートウェイと同じく、loopback でも X-Requested-With: ControlDeck が無ければ 401（2026-12-19 実機で見落とした点）。"""
-        if self.headers.get("X-Requested-With") == "ControlDeck":
+        """本物のゲートウェイと同じく、loopback でも X-Requested-With: ControlDeck が無い要求（2026-12-19 実機で見落とした点）と、
+        HTTP/1.0 の要求（ControlDeck v0.454〜の security/localhost.py。2026-12-28）は 401。"""
+        if self.headers.get("X-Requested-With") == "ControlDeck" and self.request_version != "HTTP/1.0":
             return True
-        self.send_response(401)
-        self.end_headers()
-        self.wfile.write(b'{"detail":"bad key"}')
+        self._json({"detail": "bad key"}, 401)
         return False
 
     def do_GET(self):
@@ -73,12 +78,13 @@ class Gateway(http.server.BaseHTTPRequestHandler):
             return self._json({"ok": True})
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
         try:
-            self.wfile.write(b'data: {"t":"first"}\n\n')
-            self.wfile.flush()
+            self._chunk(b'data: {"t":"first"}\n\n')
             Gateway.release.wait(10)
-            self.wfile.write(b'data: {"t":"late"}\n\n')
+            self._chunk(b'data: {"t":"late"}\n\n')
+            self._chunk(b"")
         except OSError:
             pass
 
@@ -188,8 +194,9 @@ class ControlDeckUpstreamTests(CdCase):
                   headers={"Authorization": f"Bearer {KEY}"})
         r = c.getresponse()
         self.assertEqual(r.status, 200)
-        self.assertIn(b"first", r.fp.readline())
+        self.assertIn(b"first", r.readline())
         Gateway.release.set()
+        self.assertIn(b"late", r.read())
         c.close()
 
     def test_only_gateway_paths_are_relayed(self):

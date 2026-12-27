@@ -258,7 +258,7 @@ def _check_activity(code: int, body: bytes) -> tuple[dict | None, str | None]:
     return data, None
 
 
-def _http_body(raw: bytes) -> tuple[int, bytes]:
+def http_body(raw: bytes) -> tuple[int, bytes]:
     """HTTP/1.x の応答（接続を閉じるまで読んだ全部）から (状態コード, 本文)。Content-Length・chunked・閉じるまで、のどれでも読む。"""
     head, _, rest = raw.partition(b"\r\n\r\n")
     lines = head.split(b"\r\n")
@@ -313,7 +313,7 @@ def fetch_activity_ex(port: int, timeout: float = 1.5) -> tuple[dict | None, str
             if not chunk:
                 break
             buf += chunk
-        code, body = _http_body(buf)
+        code, body = http_body(buf)
         return _check_activity(code, body[:64 * 1024]) if code else (None, "bad_http")
     except (TimeoutError, OSError) as exc:   # つながらない・TLS の失敗・時間切れ（ssl.SSLError は OSError）
         return None, "timeout" if isinstance(exc, TimeoutError) else "unreachable"

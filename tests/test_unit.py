@@ -39,7 +39,7 @@ class UnitContentTests(unittest.TestCase):
         根拠: 2026-12-19 利用者の依頼（自己回復・ループで前の版へ完全復帰・メモリ軽量）。"""
         u = _unit_text()
         for needle in ("Type=notify", "WatchdogSec=", "StartLimitIntervalSec=", "StartLimitBurst=", "OnFailure=controldeck-node-recover.service",
-                       "MemoryHigh=", "MemoryMax=", "Environment=XDG_RUNTIME_DIR=%t", "Environment=DBUS_SESSION_BUS_ADDRESS=", "Restart=on-failure"):
+                       "MemoryHigh=", "MemoryMax=", "Environment=MALLOC_TRIM_THRESHOLD_=1048576", "Environment=XDG_RUNTIME_DIR=%t", "Environment=DBUS_SESSION_BUS_ADDRESS=", "Restart=on-failure"):
             self.assertIn(needle, u)
         self.assertRegex(u, r"ExecStartPre=/bin/bash %h/controldeck-node/guard\.sh pre")
         # モジュール起動（#28）: -I -S -c で current の絶対パスを path に入れて import し、引数は -c の後ろ

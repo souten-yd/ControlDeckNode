@@ -482,7 +482,7 @@ def op_diag(req: dict, runner=None) -> dict:
         "last_yield": req.get("last_yield"),
         "allowed_peers": req.get("allowed_peers") or [], "peer_rejects": req.get("peer_rejects") or 0,
         "listen_hosts": req.get("listen_hosts") or [],
-        "warnings": warnings_of(cfg) + (["upstream.mode=controldeck ですが ControlDeck のゲートウェイの /v1/status が読めません（ControlDeck が止まっている・url が違う）"]
+        "warnings": warnings_of(cfg) + (["upstream.mode=controldeck ですが ControlDeck のゲートウェイの /v1/status が読めません（ControlDeck が止まっている・url が違う・代理が手元とみなされていない。/status の server.last_error）"]
                                          if cfg["upstream"].get("mode") == "controldeck" and (st.get("upstream") or {}).get("healthy") is False else [])
                      + [f"待ち受けの住所 {h} をまだ bind できません（{why}）。10 秒ごとに再試行します"
                         for h, why in (req.get("listen_pending") or {}).items()],
