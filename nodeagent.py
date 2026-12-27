@@ -62,8 +62,10 @@ CD_LOCAL_HEADER = ("X-Requested-With", "ControlDeck")
 # 手元のノードだけで処理する。ノードを「手元の LLM」として登録した司令塔の守る資料が、この中継からクラウドへ出ないための最後の層。
 CD_CONFIDENTIAL_HEADER = ("X-Control-Deck-Confidential", "1")
 CD_SET_HEADERS = (CD_LOCAL_HEADER, CD_CONFIDENTIAL_HEADER)
-# controldeck の中継で通す口（ControlDeck のゲートウェイ models_mgmt/gateway.py の /v1/*。モデル名は英数字と ._:- だけ）
-CD_PATHS = re.compile(r"/v1/(models(/[A-Za-z0-9][A-Za-z0-9._:-]{0,127}/load)?|status|embeddings|rerank|audio/transcriptions|audio/speech|node|chat/completions)")
+# controldeck の中継で通す口（ControlDeck のゲートウェイ models_mgmt/gateway.py の /v1/*。モデル名は英数字と ._:- だけ）。
+# /v1/lend/* は Add-on の貸し借り（ControlDeck の docs/addon-lending.md）。貸してよい相手・物は ControlDeck が専用の見出しの値で確かめる。
+CD_PATHS = re.compile(r"/v1/(models(/[A-Za-z0-9][A-Za-z0-9._:-]{0,127}/load)?|status|embeddings|rerank|audio/transcriptions|audio/speech|node|chat/completions"
+                      r"|lend(/[A-Za-z0-9][A-Za-z0-9._:-]{0,127}){1,5})")
 OPS_MAX = 2                      # 同時に起こす操作の処理の上限
 HEAD_MAX = 16 * 1024
 BODY_MAX = {"/v1": 64 * 1024 * 1024, "/control": 64 * 1024}
@@ -3062,7 +3064,7 @@ class AgentServer:
         if sup.busy()[0]:
             return self._busy_503(c)
         model = None
-        if c.body:
+        if c.body and not c.path.startswith("/v1/lend/"):       # 貸し借りの本文は資料のバイト列のことがあり、model も無い
             try:
                 model = json.loads(bytes(c.body)).get("model")
             except (ValueError, AttributeError):

@@ -60,6 +60,11 @@ class Gateway(http.server.BaseHTTPRequestHandler):
             return self._json({"object": "list", "data": [{"id": "qwen"}, {"id": "gemma"}, {"id": "cloud:openrouter/x/y"}]})
         self._json({"ok": 1})
 
+    def do_PUT(self):
+        n = len(self._rec())
+        if self._local_ok():
+            self._json({"received": n})
+
     def do_POST(self):
         self._rec()
         if not self._local_ok():
@@ -196,6 +201,24 @@ class ControlDeckUpstreamTests(CdCase):
         self.assertEqual(len(Gateway.log), n)
         self.assertEqual(self.req("POST", "/v1/models/gemma/load", {})[0], 200)
         self.assertEqual(Gateway.log[-1][1], BASE + "/models/gemma/load")
+
+    def test_lending_paths_are_relayed_as_they_are(self):
+        """目的: Add-on の貸し借り（/v1/lend/*）を、本文（JSON でないバイト列）・問い合わせ・専用の見出しごとゲートウェイへ渡す。依頼者の鍵は渡さず、道を外す名前は 404。
+        根拠: 2026-12-27 利用者「MediaForge や SonicForge は推論 PC で実行し、成果物は司令塔へ渡す」。"""
+        body = b"[" * 200_000 + b"\xff\x00"          # JSON として読むと壊れる・深すぎる中身
+        status, _h, raw = self.req("PUT", "/v1/lend/uploads/u1?offset=4194304", raw=body, headers={"X-Control-Deck-Lend": "s"})
+        self.assertEqual((status, json.loads(raw)["received"]), (200, len(body)))
+        method, path, headers, got = Gateway.log[-1]
+        headers = {k.lower(): v for k, v in headers.items()}          # 見出しの名前は小文字で渡る
+        self.assertEqual((method, path, got), ("PUT", "/api/v1/llm/v1/lend/uploads/u1?offset=4194304", body))
+        self.assertEqual(headers.get("x-control-deck-lend"), "s")
+        self.assertNotIn("authorization", headers)
+        self.assertEqual(headers.get("x-control-deck-confidential"), "1")
+        self.req("GET", "/v1/lend/assets/media-forge/asset_1", headers={"Range": "bytes=10-"})
+        self.assertEqual(Gateway.log[-1][1], "/api/v1/llm/v1/lend/assets/media-forge/asset_1")
+        self.assertEqual({k.lower(): v for k, v in Gateway.log[-1][2].items()}.get("range"), "bytes=10-")
+        for bad in ("/v1/lend", "/v1/lend/", "/v1/lend/../node", "/v1/lend/%2e%2e/x", "/v1/lend/a//b", "/v1/lend/a/b/c/d/e/f"):
+            self.assertEqual(self.req("GET", bad)[0], 404, bad)
 
     def test_status_reports_upstream_and_gateway_down(self):
         """目的: /status に上流の種類と健康が出て、loaded・available はゲートウェイから。ゲートウェイが読めない回数が限度を超えたら server_down で断る。

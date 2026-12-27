@@ -11,11 +11,12 @@
   linux は既定でゲームの検出（`game.enabled`）と SteamShine の検出（`steamshine.enabled`）が切（設定で入にできる）。切のとき busy の `gaming`・`streaming` は起きない。
 - `kind`（`/status` の `node.kind`。自由な文字列で ControlDeck は表示と判断の材料にする）: `steamos-vulkan`・`steamos-rocm`・`linux-rocm`（/opt/rocm のある AMD）・`linux-vulkan`・`linux-cuda`。
 - `upstream.mode`（`/status` の `upstream.mode`・`upstream.healthy`）: `llama-swap`（既定。代理が llama-swap と llama-server を起こす）か `controldeck`。
-  `controldeck` は代理が子を起こさず、`/v1/*` の決まった口（`/v1/models`・`/v1/models/{m}/load`・`/v1/status`・`/v1/embeddings`・`/v1/rerank`・`/v1/audio/transcriptions`・`/v1/audio/speech`・`/v1/node`・`/v1/chat/completions`）だけを
+  `controldeck` は代理が子を起こさず、`/v1/*` の決まった口（`/v1/models`・`/v1/models/{m}/load`・`/v1/status`・`/v1/embeddings`・`/v1/rerank`・`/v1/audio/transcriptions`・`/v1/audio/speech`・`/v1/node`・`/v1/chat/completions`・`/v1/lend/*`）だけを
   同じ機械の ControlDeck のゲートウェイ（`upstream.url`。既定 `http://127.0.0.1:8765/api/v1/llm/v1`。loopback の http だけ）へそのまま中継する（SSE も流す）。
   上流の鍵は持たない。ゲートウェイは loopback でも `X-Requested-With: ControlDeck` が無ければ鍵を求める（ControlDeck の security/localhost.py）ので、代理が自分で付ける。依頼者の `Authorization` は上流へ渡さない。知らない口は 404。
   **手元の LLM だけ**: 中継する依頼には全部 `X-Control-Deck-Confidential: 1` を付ける（依頼者が送った同名の見出しは捨てる）。ゲートウェイはこの印があると `cloud:` と RunPod へ出さず、手元のノードだけで処理する。
   さらに `/v1/models` は代理が `cloud:` を外した一覧を返し、`model` が `cloud:` で始まる依頼は上流へ送らずに 403 `{"error":{"type":"refused","code":"local_only"}}` で断る（このノードを手元の LLM として登録した司令塔の守る資料をクラウドへ出さない）。
+  `/v1/lend/*` は Add-on の貸し借り（ControlDeck の `docs/addon-lending.md`）。GET・POST・PUT と、`Range`・`X-Control-Deck-Lend` などの見出し・問い合わせの文字列をそのまま渡し、中身は見ない。誰に何を貸すかは ControlDeck が確かめる。
   `upstream.healthy` はゲートウェイの `/v1/status` が読めるか（読めない回数が限度を超えると busy `server_down`）。`server.loaded` はそこの `loaded`、`server.available` は `/v1/models` から `cloud:` を外した物。
   ゲーム・配信・電源・手動で busy になっても上流（ControlDeck のランタイム）は止めない（新しい依頼を断り、走っている依頼を切るだけ）。
 
