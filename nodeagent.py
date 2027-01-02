@@ -34,7 +34,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gamedetect  # noqa: E402
 
-__version__ = "0.8.0"  # 版の置き場はここ 1 か所（packaging/package.py と Release のタグ v<版> がこれを読む）
+__version__ = "0.8.1"  # 版の置き場はここ 1 か所（packaging/package.py と Release のタグ v<版> がこれを読む）
 def _installed_version() -> str:
     """版のフォルダの VERSION（パッケージが書く。開発用の版 <版>-dev.<時刻> もここ）。無ければ __version__。"""
     try:
@@ -2055,6 +2055,7 @@ class Supervisor:
             "game": self.game.as_dict() if self.game else None,
             "manual_disabled": self.manual_disabled(),
             "gpu": gpu,
+            "system": gamedetect.read_memory(self.proc_root),
             "server": {"state": self.server_state, "pid": self.proc.pid if self.proc else None,
                        "loaded": list(self.loaded), "available": list(self.cd_available) if self.cd else sorted(avail),
                        "runtimes": {} if self.cd else {a: avail[a]["runtime"] for a in sorted(avail)},

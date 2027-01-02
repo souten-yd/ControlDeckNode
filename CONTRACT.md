@@ -104,11 +104,13 @@
  "node":{"id":"steamos-pc","kind":"steamos-vulkan","agent_version":"0.2.0"},
  "busy":false, "reason":null, "since":null, "resume_at":null, "game":null, "manual_disabled":false,
  "gpu":{"vendor":"amd","busy_percent":3,"vram_used_mb":9000,"vram_total_mb":16384},
+ "system":{"memory_used_mb":9800,"memory_total_mb":32000},
  "server":{"state":"running","pid":4242,"loaded":["qwen-14b"],"available":["qwen-14b","gemma-12b"],
            "slots":{"total":2,"in_use":0},"model_slots":{"qwen-14b":2,"gemma-12b":2},"missing":[],"last_error":null},
  "switching":null, "switch_cost":{"seconds":60,"hold_seconds":300,"hold_until":null},
  "inflight":0, "lend":null, "ops":["diag","events","power","update","rollback","logs","models"], "time":1700000000.0}
 ```
+`system`（0.8.1〜）は機械の RAM（MB）。`memory_used_mb` は、すぐ空けられる分（MemAvailable）を除いた残り。読めなければ空の `{}`（0 とは言わない）。
 `inflight` は走っている中継の全部（推論と貸し借り）。`lend`（0.8.0〜）は貸し借りの分 `{"inflight","max"}`で、後ろに ControlDeck の無い機械（貸せない）では null。
 どちらの中継も、続いている間は電源と更新を 409 `inference_running` で断る（force は除く）。長い受け渡しや待つ要求の間に、自動の眠りで切れない。
 `reason` は `gaming`（Steam の reaper SteamLaunch）・`streaming`（SteamShine の配信）・`power`（電源の操作中）・`manual`・`loading`・`server_down`（部品はあるのに推論サーバが動いていない）・`not_installed`（部品が置かれていない）。

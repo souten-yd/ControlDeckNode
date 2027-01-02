@@ -6,6 +6,7 @@
              "upstream": {"mode": "llama-swap", "healthy": true},
              "busy": false, "reason": null, "since": null, "resume_at": null, "game": null, "manual_disabled": false,
              "gpu": {"vendor": "amd", "busy_percent": 3, "vram_used_mb": 9000, "vram_total_mb": 16384},
+             "system": {"memory_used_mb": 9800, "memory_total_mb": 32000},
              "server": {"state": "running", "pid": 4242, "loaded": ["qwen-14b"], "available": ["qwen-14b", "gemma-12b"],
                         "slots": {"total": 2, "in_use": 0}, "last_error": null,
                         "runtimes": {"qwen-14b": "llama.cpp", "gemma-12b": "llama.cpp"},
