@@ -370,6 +370,22 @@ def _read_int(path: str) -> int | None:
         return None
 
 
+def read_memory(proc_root: str | os.PathLike = "/proc") -> dict[str, int]:
+    """機械の RAM（MB）。使っている量は、すぐ空けられる分（MemAvailable）を除いた残り。読めなければ空（0 と言わない）。"""
+    got: dict[str, int] = {}
+    try:
+        with open(os.path.join(proc_root, "meminfo"), encoding="ascii", errors="replace") as f:
+            for line in f:
+                key, _, value = line.partition(":")
+                if key in ("MemTotal", "MemAvailable"):
+                    got[key] = int(value.split()[0]) // 1024
+                    if len(got) == 2:
+                        return {"memory_used_mb": max(0, got["MemTotal"] - got["MemAvailable"]), "memory_total_mb": got["MemTotal"]}
+    except (OSError, ValueError, IndexError):
+        pass
+    return {}
+
+
 def read_gpu(sys_root: str | os.PathLike = "/sys", vendor: str = "auto", runner=None) -> GpuInfo:
     """AMD は /sys/class/drm/card*/device/{gpu_busy_percent,mem_info_vram_used,mem_info_vram_total}、NVIDIA は nvidia-smi。"""
     if vendor in ("auto", "amd"):

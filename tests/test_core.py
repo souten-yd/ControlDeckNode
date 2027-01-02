@@ -84,6 +84,18 @@ class GameDetectTests(unittest.TestCase):
         self.assertEqual(gamedetect.read_gpu(self.tmp).as_dict(),
                          {"vendor": "amd", "busy_percent": 37, "vram_used_mb": 2048, "vram_total_mb": 16384})
 
+    def test_read_memory(self):
+        """目的: 機械の RAM を /proc/meminfo から読む。すぐ空けられる分は、使っている量に入れない。読めない時は 0 でなく空。
+        根拠: 利用者 2027-01-02「RAMメモリも表示して」（ホームのゲーム PC に、VRAM だけが出ていた）。"""
+        self.assertEqual(gamedetect.read_memory(self.tmp / "none"), {})
+        proc = self.tmp / "proc-ram"
+        proc.mkdir()
+        (proc / "meminfo").write_text("MemTotal:       32768000 kB\nMemFree:          512000 kB\nMemAvailable:   22528000 kB\n")
+        self.assertEqual(gamedetect.read_memory(proc), {"memory_used_mb": 10000, "memory_total_mb": 32000})
+        for broken in ("MemTotal:       32768000 kB\n", "MemTotal: x kB\n", ""):
+            (proc / "meminfo").write_text(broken)
+            self.assertEqual(gamedetect.read_memory(proc), {})
+
 
 class SupervisorFlowTests(AgentCase):
     cfg_over = {"swap": {"ttl": 600}}
